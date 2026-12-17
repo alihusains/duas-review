@@ -1,0 +1,801 @@
+const NODES = (window.DATA || {}).nodes || {};
+const ROOTS = (window.DATA || {}).roots || [];
+let stack = [{ type: "home" }];
+let mode = "lines";
+let itemTab = "lines";
+let oldField = "arabic";
+let oldMode = "raw";
+let editingId = null;
+let ITEM_META = {};   // category_id -> {hasOld, hasLines, approved, lineCount}
+let CURRENT_ITEM = null;
+let CURRENT_CAT = null;
+
+// ---------- Turso client ----------
+function getCfg() { try { return JSON.parse(localStorage.getItem("dua_turso_cfg") || "{}"); } catch (e) { return {}; } }
+function setCfg(c) { localStorage.setItem("dua_turso_cfg", JSON.stringify(c)); }
+function pipelineUrl(u) {
+  u = (u || "").trim().replace(/\/+$/, "");
+  if (u.startsWith("libsql://")) u = "https://" + u.slice(9);
+  if (u.startsWith("http://")) u = "https://" + u.slice(7);
+  if (!u.endsWith("/v2/pipeline")) u += "/v2/pipeline";
+  return u;
+}
+function enc(v) {
+  if (v === null || v === undefined) return { type: "null" };
+  if (typeof v === "boolean") return { type: "integer", value: v ? "1" : "0" };
+  if (typeof v === "number") {
+    if (Number.isInteger(v)) return { type: "integer", value: String(v) };
+    return { type: "float", value: v };
+  }
+  return { type: "text", value: String(v) };
+}
+function dec(cell) {
+  if (cell === null || cell === undefined) return null;
+  const t = cell.type, v = cell.value;
+  if (t === "null") return null;
+  if (t === "integer") { const n = Number(v); return Number.isFinite(n) ? n : v; }
+  if (t === "float") return Number(v);
+  return v;
+}
+async function turso(sql, args) {
+  const c = getCfg();
+  const url = pipelineUrl(c.url || window.DEFAULT_TURSO_URL || "");
+  const token = c.token;
+  if (!url || !token) throw new Error("Set database URL and token in Settings first.");
+  const body = JSON.stringify({ requests: [
+    { type: "execute", stmt: { sql: sql, args: (args || []).map(enc) } },
+    { type: "close" }
+  ]});
+  const res = await fetch(url, { method: "POST", headers: {
+    "Authorization": "Bearer " + token, "Content-Type": "application/json" }, body });
+  if (!res.ok) throw new Error("HTTP " + res.status + " " + await res.text());
+  const j = await res.json();
+  const r0 = (j.results || [])[0];
+  if (!r0 || r0.type !== "ok") throw new Error(JSON.stringify(r0));
+  const result = r0.response.result;
+  const cols = (result.cols || []).map(x => x.name);
+  const rows = result.rows || [];
+  return rows.map(row => {
+    const o = {};
+    cols.forEach((name, i) => { o[name] = dec(row[i]); });
+    return o;
+  });
+}
+async function tursoMany(stmts) {
+  const c = getCfg();
+  const url = pipelineUrl(c.url || window.DEFAULT_TURSO_URL || "");
+  const token = c.token;
+  const reqs = stmts.map(s => ({ type: "execute", stmt: { sql: s.sql, args: (s.args || []).map(enc) } }));
+  reqs.push({ type: "close" });
+  const res = await fetch(url, { method: "POST", headers: {
+    "Authorization": "Bearer " + token, "Content-Type": "application/json" },
+    body: JSON.stringify({ requests: reqs }) });
+  if (!res.ok) throw new Error("HTTP " + res.status + " " + await res.text());
+  const j = await res.json();
+  for (const r of (j.results || [])) {
+    if (r.type !== "ok" && r.response && r.response.type !== "close") throw new Error(JSON.stringify(r));
+  }
+  return j;
+}
+
+// ---------- helpers ----------
+function esc(s) { return (s || "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function nodeName(n) { return (n && (n.lang || n.eng)) || ("#" + (n && n.id)); }
+function pathOf(id) {
+  const p = []; let cur = NODES[String(id)]; let seen = 0;
+  while (cur && seen++ < 50) { p.unshift(cur); cur = cur.parent !== null ? NODES[String(cur.parent)] : null; }
+  return p;
+}
+function rootOf(id) {
+  let cur = NODES[String(id)];
+  while (cur && cur.parent !== null && NODES[String(cur.parent)]) cur = NODES[String(cur.parent)];
+  return cur;
+}
+
+// ---------- Arabic / text normalization (ported from arabic_match/compare_util) ----------
+const AR_MARKS = /[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]/g;
+function normAr(s) {
+  if (!s) return "";
+  s = s.normalize("NFC");
+  s = s.replace(AR_MARKS, "");
+  const map = {"أ":"ا","إ":"ا","آ":"ا","ٱ":"ا","ى":"ي","ی":"ي","ئ":"ي","ے":"ي","ة":"ه","ۃ":"ه","ہ":"ه","ھ":"ه","ؤ":"و","ء":"","ک":"ك","گ":"ك","پ":"ب","چ":"ح","ژ":"ز","ٹ":"ت","ڈ":"د","ڑ":"ر","ں":"ن","ۂ":"ه"};
+  let out = "";
+  for (const ch of s) out += (map[ch] !== undefined ? map[ch] : ch);
+  return out.replace(/[^\p{L}\p{N}]/gu, "");
+}
+function normText(s) {
+  if (!s) return "";
+  s = s.replace(/\n/g, " ").normalize("NFC");
+  let out = "";
+  for (const ch of s) {
+    const code = ch.charCodeAt(0);
+    if (code >= 0x0600 && code <= 0x06FF) out += normAr(ch);
+    else if (code >= 0x0A80 && code <= 0x0AFF) out += ch;
+    else if (/[\p{L}\p{N}]/u.test(ch)) out += ch;
+  }
+  return out;
+}
+
+// ---------- parse_lines port (classify_item) ----------
+const RE_STYLE = /<style.*?<\/style>/gis;
+const RE_DIV = /<div\s+class='([^']+)'>(.*?)<\/div>/gis;
+const RE_BR = /<br\s*\/?>/gi;
+const RE_TAG = /<[^>]+>/g;
+const RE_WS = /[ \t\u00A0]+/g;
+function cleanText(raw) {
+  let t = raw.replace(RE_TAG, "");
+  t = t.replace(/&amp;/g,"&").replace(/&lt;/g,"<").replace(/&gt;/g,">").replace(/&quot;/g,'"').replace(/&#39;/g,"'");
+  t = t.replace(/\r/g, "");
+  t = t.replace(RE_WS, " ");
+  return t.trim();
+}
+function extractBlob(blob) {
+  const out = [];
+  if (!blob) return out;
+  const body = blob.replace(RE_STYLE, "");
+  const parts = body.split(/(<div\s+class='[^']+'>.*?<\/div>)/is);
+  for (const part of parts) {
+    if (!part) continue;
+    const m = part.match(/^<div\s+class='([^']+)'>(.*)<\/div>$/is);
+    if (m) {
+      let cls = m[1].trim().toLowerCase();
+      if (cls === "arbic") cls = "arabic";
+      const content = m[2];
+      for (const seg of content.split(RE_BR)) {
+        const txt = cleanText(seg);
+        if (txt) out.push({ cls, text: txt });
+      }
+    } else {
+      for (const seg of part.split(RE_BR)) {
+        const txt = cleanText(seg);
+        if (txt) out.push({ cls: "non_div", text: txt });
+      }
+    }
+  }
+  return out;
+}
+function classifyItem(arBlob, trBlob, tlBlob) {
+  const fields = ["arabic","translation","transliteration"];
+  const blobs = [arBlob, trBlob, tlBlob];
+  const raw = [];
+  for (let fi = 0; fi < 3; fi++) {
+    for (const {cls, text} of extractBlob(blobs[fi])) {
+      raw.push({ field: fields[fi], cls, text });
+    }
+  }
+  const hasContent = { arabic: false, translation: false, transliteration: false };
+  for (const r of raw) {
+    if (r.cls === "arabic") hasContent[r.field] = true;
+    if (r.cls === "guj" && (r.field === "translation" || r.field === "transliteration")) hasContent[r.field] = true;
+  }
+  const FIELD_LANG = { arabic: "ar", translation: "tr", transliteration: "tl" };
+  const instrHint = /(પઢે|પઢો|કહે|કહો|વાર|વખત|મરતબા|સો|એક|દસ|પઢના|વાંચ|વંચાણ)/;
+  const rows = [];
+  for (const r of raw) {
+    let target = "english", flag = null;
+    if (r.cls === "arabic") target = "ar";
+    else if (r.cls === "guj") {
+      if (r.field === "arabic") target = "english";
+      else if (r.field === "translation") target = "tr";
+      else if (r.field === "transliteration") target = "tl";
+      else target = "english";
+    } else if (r.cls === "gujb") {
+      if (!hasContent[r.field] && r.text.length > 60 && !instrHint.test(r.text)) {
+        target = FIELD_LANG[r.field]; flag = "gujb_content_suspect";
+      } else target = "english";
+    } else if (r.cls === "non_div") {
+      target = "english"; flag = "non_div_text";
+    } else {
+      target = "english"; flag = "unknown_div_class:" + r.cls;
+    }
+    rows.push({ field: r.field, div_class: r.cls, text: r.text, target, flag });
+  }
+  return rows;
+}
+function buildCmp(o_ar, o_tr, o_tl, lines) {
+  const old = { ar: [], tr: [], tl: [], en: [] };
+  for (const r of classifyItem(o_ar || "", o_tr || "", o_tl || "")) {
+    let k = r.target === "english" ? "en" : r.target;
+    if (old[k] && r.text) old[k].push(r.text);
+  }
+  const COLS = ["ar","tr","tl","en"];
+  const cmp = {};
+  for (const col of COLS) {
+    const new_texts = lines.map(l => l[col]).filter(v => v && v.trim());
+    const oldNorm = normText(old[col].join(""));
+    const newNorm = normText(new_texts.join(""));
+    let matched = 0, added = 0;
+    for (const l of lines) {
+      const v = l[col];
+      if (v && v.trim()) {
+        const ok = normText(v) && oldNorm.includes(normText(v)) ? 1 : 0;
+        if (!l.m) l.m = {};
+        l.m[col] = ok;
+        if (ok) matched++; else added++;
+      }
+    }
+    const missing = old[col].filter(t => normText(t) && !newNorm.includes(normText(t)));
+    cmp[col] = { same: oldNorm === newNorm, old: old[col].length, new: new_texts.length,
+      matched, added, missing: missing.length, miss: missing.slice(0,60) };
+  }
+  return cmp;
+}
+
+// ---------- navigation ----------
+function render() {
+  const state = stack[stack.length - 1] || { type: "home" };
+  document.getElementById("backBtn").disabled = stack.length <= 1;
+  document.getElementById("crumb").innerHTML = crumbHtml(state);
+  if (state.type === "home") renderHome();
+  else if (state.type === "cat") renderCat(state.id);
+  else if (state.type === "item") renderItemView(state.id);
+  else if (state.type === "pending") renderPending();
+  document.getElementById("appTitle").textContent = titleFor(state);
+  window.scrollTo(0, 0);
+}
+function titleFor(state) {
+  if (state.type === "home") return "દુઆઓ";
+  if (state.type === "cat") { const n = NODES[String(state.id)]; return n ? nodeName(n) : "Category"; }
+  if (state.type === "pending") return "Pending changes";
+  const n = NODES[String(state.id)]; return n ? nodeName(n) : "Item";
+}
+function crumbHtml(state) {
+  const parts = [`<button onclick="openHome()">Home</button>`];
+  if (state.type === "cat") pathOf(state.id).forEach(n => parts.push(`<button onclick="openCat(${n.id})">${esc(nodeName(n))}</button>`));
+  else if (state.type === "item") pathOf(state.id).forEach((n,i,arr) => {
+    if (i === arr.length-1) parts.push(`<span>${esc(nodeName(n))}</span>`);
+    else parts.push(`<button onclick="openCat(${n.id})">${esc(nodeName(n))}</button>`);
+  });
+  else if (state.type === "pending") parts.push(`<span>Pending changes</span>`);
+  return parts.join(" › ");
+}
+function go(state, keepMode) {
+  stack.push(state);
+  if (!keepMode) { mode = "lines"; itemTab = "lines"; oldField = "arabic"; oldMode = "raw"; editingId = null; }
+  render();
+}
+function goBack() { if (stack.length > 1) { stack.pop(); render(); } }
+function openHome() { stack = [{ type: "home" }]; render(); }
+function openCat(id) {
+  const n = NODES[String(id)];
+  if (!n) { alert("Category " + id + " is not in the local database."); return; }
+  if (!n.children.length && ITEM_META[String(id)]) { go({ type: "item", id }); return; }
+  go({ type: "cat", id });
+}
+function openItem(id) { go({ type: "item", id }); }
+function openPending() { go({ type: "pending", id: null }, true); }
+function setMode(m) { mode = m; render(); }
+function setItemTab(t) { itemTab = t; render(); }
+function setOldField(f) { oldField = f; render(); }
+function setOldMode(m) { oldMode = m; render(); }
+
+function renderHome() {
+  const html = [`<h2 class="section-title gj">દુઆઓ</h2><div class="section-sub">Choose a section</div><div class="sec-grid">`];
+  ROOTS.forEach(rid => {
+    const n = NODES[String(rid)];
+    html.push(`<button class="sec-card" onclick="openCat(${rid})">
+      <span class="gj">${esc(n.lang)}</span><small>${esc(n.eng)}</small>
+      <span class="cnt">${n.children.length ? n.children.length + " categories" : "item"}</span>
+    </button>`);
+  });
+  html.push("</div>");
+  document.getElementById("view").innerHTML = html.join("");
+}
+
+function hasNew(id) { const m = ITEM_META[String(id)]; return !!(m && m.hasLines); }
+
+function renderCat(id) {
+  const n = NODES[String(id)];
+  if (!n) { document.getElementById("view").innerHTML = '<div class="notice">Category not found.</div>'; return; }
+  if (!n.children.length) {
+    document.getElementById("view").innerHTML = `<h2 class="section-title gj">${esc(nodeName(n))}</h2>
+      <div class="section-sub">${esc(n.eng)}</div>
+      <div class="notice">This category has no item row in item_translations.</div>`;
+    return;
+  }
+  const html = [`<h2 class="section-title gj">${esc(nodeName(n))}</h2>
+    <div class="section-sub">${esc(n.eng)}${n.children.length ? " · " + n.children.length + " subcategories" : ""}</div>
+    <div class="cat-list">`];
+  n.children.forEach((cid, i) => {
+    const ch = NODES[String(cid)];
+    const leaf = !ch.children.length;
+    const meta = ITEM_META[String(cid)];
+    let badge = "";
+    if (leaf) {
+      if (!meta) badge = `<span class="badge none">no item</span>`;
+      else if (meta.hasLines) badge = `<span class="badge new">${meta.lineCount} lines</span>`;
+      else badge = `<span class="badge oldonly">old only</span>`;
+    } else {
+      const hasAnyNew = (function anyNew(x) {
+        const nx = NODES[String(x)];
+        if (!nx.children.length) return hasNew(x);
+        return nx.children.some(anyNew);
+      })(cid);
+      if (!hasAnyNew) badge = `<span class="badge oldonly">old only</span>`;
+    }
+    html.push(`<button class="cat-row" onclick="${leaf && meta ? `openItem(${cid})` : `openCat(${cid})`}">
+      <span class="num">${i + 1}</span>
+      <span class="txt"><span class="gj">${esc(ch.lang)}</span>${ch.eng ? `<span class="en">${esc(ch.eng)}</span>` : ""}</span>
+      ${badge}
+      <span class="arrow">${leaf && meta ? "›" : ch.children.length ? "›" : ""}</span>
+    </button>`);
+  });
+  html.push("</div>");
+  document.getElementById("view").innerHTML = html.join("");
+}
+
+// ---------- item loading ----------
+async function loadItem(catId) {
+  const rows = await turso(
+    "SELECT id, category_id, sequence, language_title, arabic, translation, transliteration, english, is_line_by_line, majmuo_cont_id FROM item_translations WHERE category_id=? ORDER BY sequence, id",
+    [catId]);
+  let old = rows.find(r => r.sequence === 0) || null;
+  const seq1 = rows.find(r => r.sequence === 1) || null;
+  const lines = rows.filter(r => r.sequence >= 2).map(r => ({
+    id: r.id, seq: r.sequence, ar: r.arabic, tr: r.translation, tl: r.transliteration, en: r.english,
+    contId: r.majmuo_cont_id
+  }));
+  let item_id = old ? old.id : (rows.length ? rows[0].id : null);
+  let title = old ? (old.language_title || "") : (rows.length ? (rows[0].language_title || "") : "");
+  if (!title && rows.length) {
+    const r = await turso("SELECT language_title FROM item_translations WHERE id=?", [rows[0].id]);
+    title = r.length ? (r[0].language_title || "") : "";
+  }
+  const approved = !!(old && old.is_line_by_line) || rows.some(r => r.is_line_by_line);
+  const item = {
+    item_id, title,
+    orig: old ? { arabic: old.arabic, translation: old.translation, transliteration: old.transliteration, english: old.english } : { arabic: null, translation: null, transliteration: null, english: null },
+    hasOld: !!old,
+    blank: !!seq1,
+    blankId: seq1 ? seq1.id : null,
+    blankEn: seq1 ? seq1.english : null,
+    approved,
+    lines,
+    cmp: lines.length ? buildCmp(old ? old.arabic : null, old ? old.translation : null, old ? old.transliteration : null, lines) : null
+  };
+  // attach cmp missing etc already
+  CURRENT_ITEM = item;
+  return item;
+}
+
+async function refreshItem(catId) {
+  const item = await loadItem(catId);
+  ITEM_META[String(catId)] = { hasOld: item.hasOld, hasLines: item.lines.length > 0, approved: item.approved, lineCount: item.lines.length };
+  CURRENT_ITEM = item;
+  return item;
+}
+
+function renderItemView(catId) {
+  const n = NODES[String(catId)];
+  if (!n) { document.getElementById("view").innerHTML = '<div class="notice">Category not found.</div>'; return; }
+  const it = CURRENT_ITEM;
+  if (!it) {
+    document.getElementById("view").innerHTML = `<div class="item-head"><h2>${esc(nodeName(n))}</h2><div class="en">${esc(n.eng)}</div></div><div class="notice">This category has no item row in item_translations.</div>`;
+    return;
+  }
+  CURRENT_CAT = catId;
+  const tabs = `<div class="tabs">
+    <button class="${itemTab === "lines" ? "active" : ""}" onclick="setItemTab('lines')">Line-by-line view</button>
+    <button class="${itemTab === "old" ? "active" : ""}" onclick="setItemTab('old')">Old view (row #1)</button>
+  </div>`;
+  const reviewBar = `<div class="review-bar">
+    ${it.approved
+      ? `<button class="btn-unapprove" onclick="setApproved(${catId}, false)">Unapprove</button>
+         <span class="review-msg" style="color:#1e6b3c">Approved · is_line_by_line = true. Old row #1 is removed.</span>`
+      : `<button class="btn-approve" onclick="setApproved(${catId}, true)" ${it.lines.length ? "" : "disabled title='No majmuo line rows for this item'"}>Approve</button>
+         <span class="review-msg">Not approved · is_line_by_line = false (default).</span>`}
+    <button class="btn-edit" onclick="addRow(${catId})">+ Add row</button>
+  </div>`;
+  let content = "";
+  if (itemTab === "old") {
+    content = oldViewBlock(it);
+  } else {
+    content = `${cmpBlock(it)}${it.blank ? blankBlock(it, catId) : ""}${it.lines.length ? `
+      <div class="toolbar">
+        <button class="${mode === "lines" ? "active" : ""}" onclick="setMode('lines')">Line view (app style)</button>
+        <button class="${mode === "table" ? "active" : ""}" onclick="setMode('table')">Table view (QA style)</button>
+      </div>
+      ${mode === "lines" ? renderCards(it, catId) : renderTable(it, catId)}` : `<div class="notice">This item has the old row only. It has no new majmuo line rows (not matched).</div>`}`;
+  }
+  const html = `<div class="item-head">
+      <h2>${esc(it.title || nodeName(n))}</h2>
+      <div class="en">${esc(n.eng)}</div>
+      <div class="meta">category_id ${catId} · item id ${it.item_id} · rows returned: ${it.hasOld ? "1 old" : "no old"}${it.blank ? " + 1 blank" : ""}${it.lines.length ? " + " + it.lines.length + " majmuo lines" : ""}</div>
+    </div>
+    ${tabs}
+    ${reviewBar}
+    ${content}`;
+  document.getElementById("view").innerHTML = html;
+  if (itemTab === "old" && oldMode === "rendered") {
+    const f = document.getElementById("oldFrame");
+    if (f) f.srcdoc = (it.orig || {}).arabic || "";
+  }
+}
+
+async function openItemView(catId) {
+  CURRENT_CAT = catId;
+  await refreshItem(catId);
+  go({ type: "item", id: catId }, false);
+}
+
+// override openCat item handling
+const _openCat = openCat;
+function openCat2(id) {
+  const n = NODES[String(id)];
+  if (!n) { alert("Category " + id + " is not in the local database."); return; }
+  if (!n.children.length && ITEM_META[String(id)]) { openItemView(id); return; }
+  go({ type: "cat", id });
+}
+// replace global openCat
+window.openCat = openCat2;
+
+async function openItem(id) { await openItemView(id); }
+
+// ---------- item helpers (port of prototype) ----------
+function prettyHtml(raw) {
+  if (!raw) return "";
+  let s = raw.replace(/<style[\s\S]*?<\/style>/gi, "<!-- style block removed -->\n");
+  s = s.replace(/<br\s*\/?>/gi, "<br>\n");
+  s = s.replace(/<\/div>/gi, "</div>\n");
+  s = s.replace(/<div\s/gi, "\n<div ");
+  s = s.replace(/\n{3,}/g, "\n\n").trim();
+  return s;
+}
+function oldViewBlock(it) {
+  const labels = { arabic: "Arabic", translation: "Translation", transliteration: "Transliteration" };
+  const fields = ["arabic", "translation", "transliteration"];
+  const raw = ((it.orig || {})[oldField]) || "";
+  let body = "";
+  if (oldMode === "raw") body = `<pre class="raw">${esc(raw) || "—"}</pre>`;
+  else if (oldMode === "parsed") body = `<pre class="raw">${esc(prettyHtml(raw)) || "—"}</pre>`;
+  else body = raw ? `<iframe id="oldFrame" class="old-frame" sandbox=""></iframe>` : '<div class="notice">This field is empty in row #1.</div>';
+  return `<div class="old">
+    <span class="tag old-tag">ROW #1 · OLD HTML BLOB</span>
+    <div class="toolbar">${fields.map(f => `<button class="${oldField === f ? "active" : ""}" onclick="setOldField('${f}')">${labels[f]}</button>`).join("")}</div>
+    <div class="toolbar">
+      <button class="${oldMode === "raw" ? "active" : ""}" onclick="setOldMode('raw')">Raw HTML</button>
+      <button class="${oldMode === "parsed" ? "active" : ""}" onclick="setOldMode('parsed')">Parsed HTML</button>
+      <button class="${oldMode === "rendered" ? "active" : ""}" onclick="setOldMode('rendered')">Rendered HTML</button>
+    </div>
+    <div class="meta" style="color:#777;font-size:12px;margin-bottom:6px">${labels[oldField]} · ${raw.length} chars</div>
+    ${body}
+  </div>`;
+}
+function blankBlock(it, catId) {
+  const bid = it.blankId;
+  return `<div class="blank-row">
+    <span class="tag blank-tag">ROW #2 · BLANK</span>
+    <input value="${esc(it.blankEn || "")}" placeholder="Type an extra instruction, then press Tab/Enter to save"
+      onchange="saveBlank(${bid}, ${catId}, this.value)" />
+  </div>`;
+}
+function mBadge(l, col) {
+  if (!l.m || l.m[col] === undefined) return "";
+  return l.m[col] ? '<span class="m-tag in">in old</span>' : '<span class="m-tag out">new</span>';
+}
+function renderTable(it, catId) {
+  return `<table style="width:100%;border-collapse:collapse">
+    <thead><tr>${["#","Arabic","Translation","Transliteration","Instruction / info",""].map(h => `<th style="border:1px solid #ddd;background:#f0f0f0;padding:7px 9px;text-align:left;font-size:12px">${h}</th>`).join("")}</tr></thead>
+    <tbody>${it.lines.map((l, i) => `<tr>
+      <td style="border:1px solid #ddd;padding:7px 9px;text-align:center;color:#666;font-size:12px">${i+1}</td>
+      <td style="border:1px solid #ddd;padding:7px 9px;direction:rtl;font-size:18px;line-height:1.9" class="${l.ar?"":"empty"}">${esc(l.ar) || "—"}${mBadge(l,"ar")}</td>
+      <td style="border:1px solid #ddd;padding:7px 9px;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.tr?"":"empty"}">${esc(l.tr) || "—"}${mBadge(l,"tr")}</td>
+      <td style="border:1px solid #ddd;padding:7px 9px;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.tl?"":"empty"}">${esc(l.tl) || "—"}${mBadge(l,"tl")}</td>
+      <td style="border:1px solid #ddd;padding:7px 9px;background:#fffbe6;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.en?"":"empty"}">${esc(l.en) || "—"}${mBadge(l,"en")}</td>
+      <td style="border:1px solid #ddd;padding:5px 6px;white-space:nowrap">
+        <button class="btn-edit" onclick="editingId=${l.id};render()">Edit</button>
+        <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
+      </td>
+    </tr>`).join("")}</tbody>
+  </table>`;
+}
+function rowEditForm(l) {
+  return `<div class="edit-grid">
+    <div><label>Arabic</label><textarea class="ar" id="cell-ar-${l.id}">${esc(l.ar || "")}</textarea></div>
+    <div><label>Translation</label><textarea id="cell-tr-${l.id}">${esc(l.tr || "")}</textarea></div>
+    <div><label>Transliteration</label><textarea id="cell-tl-${l.id}">${esc(l.tl || "")}</textarea></div>
+    <div><label>Instruction / info</label><textarea id="cell-en-${l.id}">${esc(l.en || "")}</textarea></div>
+  </div>`;
+}
+function renderCards(it, catId) {
+  return it.lines.map((l, i) => {
+    if (editingId === l.id) {
+      return `<div class="card"><div class="card-head">LINE ${i+1} · EDITING
+        <span class="row-btns">
+          <button class="btn-save" onclick="saveRow(${l.id}, ${catId})">Save</button>
+          <button onclick="editingId=null;render()">Cancel</button>
+        </span></div>${rowEditForm(l)}</div>`;
+    }
+    return `<div class="card"><div class="card-head">LINE ${i+1}
+      <span class="row-btns">
+        <button class="btn-edit" onclick="editingId=${l.id};render()">Edit</button>
+        <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
+      </span></div>
+      <div class="card-body">
+        <div class="ar"><span class="lbl">Arabic ${mBadge(l,"ar")}</span>${esc(l.ar) || '<span class="empty">—</span>'}</div>
+        <div class="tr"><span class="lbl">Translation ${mBadge(l,"tr")}</span>${esc(l.tr) || '<span class="empty">—</span>'}</div>
+        <div class="tl"><span class="lbl">Transliteration ${mBadge(l,"tl")}</span>${esc(l.tl) || '<span class="empty">—</span>'}</div>
+        <div class="en"><span class="lbl">Instruction / info ${mBadge(l,"en")}</span>${esc(l.en) || '<span class="empty">—</span>'}</div>
+      </div></div>`;
+  }).join("");
+}
+function cmpBlock(it) {
+  const c = it.cmp;
+  if (!c) return "";
+  const labels = { ar: "Arabic", tr: "Translation", tl: "Transliteration", en: "Instruction / info" };
+  const cols = ["ar","tr","tl","en"];
+  const contentSame = c.ar.same && c.tr.same && c.tl.same;
+  const rows = cols.map(col => {
+    const x = c[col];
+    const status = x.same ? '<span class="m-tag in">SAME</span>' : '<span class="m-tag out">DIFFERS</span>';
+    return `<tr><td>${labels[col]}</td><td>${status}</td><td>${x.old}</td><td>${x.new}</td>
+      <td class="ok">${x.matched}</td><td class="${x.added ? "bad" : ""}">${x.added}</td>
+      <td class="${x.missing ? "warn" : ""}">${x.missing}</td></tr>`;
+  }).join("");
+  const missBlocks = cols.filter(col => c[col].missing > 0).map(col => {
+    const x = c[col];
+    const more = x.missing > x.miss.length ? `<div style="color:#888;font-size:12px">…and ${x.missing - x.miss.length} more</div>` : "";
+    return `<details class="miss"><summary>${labels[col]}: ${x.missing} old line(s) not found in new lines</summary>
+      <ul class="miss-list">${x.miss.map(t => `<li>${esc(t)}</li>`).join("")}</ul>${more}</details>`;
+  }).join("");
+  return `<div class="cmp-box">
+    <div class="cmp-banner ${contentSame ? "ok" : "bad"}">
+      ${contentSame ? "New line rows match old content (Arabic, Translation, Transliteration)." : "New line rows differ from old content. Check the counts and the lines marked NEW."}
+    </div>
+    <table class="cmp-table">
+      <thead><tr><th>Column</th><th>Status</th><th>Old parsed lines</th><th>New lines</th><th>Found in old</th><th>New only</th><th>Old only</th></tr></thead>
+      <tbody>${rows}</tbody>
+    </table>
+    ${missBlocks}
+  </div>`;
+}
+
+// ---------- review actions ----------
+async function saveRow(id, catId) {
+  try {
+    const ar = document.getElementById("cell-ar-" + id).value.trim() || null;
+    const tr = document.getElementById("cell-tr-" + id).value.trim() || null;
+    const tl = document.getElementById("cell-tl-" + id).value.trim() || null;
+    const en = document.getElementById("cell-en-" + id).value.trim() || null;
+    const finalEn = (ar || tr || tl) ? null : en;
+    await turso("UPDATE item_translations SET arabic=?, translation=?, transliteration=?, english=? WHERE id=?", [ar, tr, tl, finalEn, id]);
+    editingId = null;
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function saveBlank(rowId, catId, value) {
+  try {
+    const v = value.trim() || null;
+    await turso("UPDATE item_translations SET english=? WHERE id=?", [v, rowId]);
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function addRow(catId) {
+  try {
+    const rows = await turso("SELECT language_title, sequence, is_line_by_line FROM item_translations WHERE category_id=? ORDER BY id", [catId]);
+    if (!rows.length) throw new Error("category has no item row");
+    const title = rows[0].language_title;
+    const maxSeq = Math.max(...rows.map(r => r.sequence || 0));
+    const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
+    const newId = maxId + 1;
+    const approved = rows.some(r => r.is_line_by_line);
+    await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      [newId, catId, maxSeq + 1, title, null, null, null, 1, null, approved ? 1 : 0]);
+    editingId = newId;
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function deleteRow(id, catId) {
+  if (!confirm("Delete this row?")) return;
+  try {
+    await turso("DELETE FROM item_translations WHERE id=? AND sequence<>0", [id]);
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function setApproved(catId, approved) {
+  const msg = approved
+    ? "Approve this item? is_line_by_line becomes true and the old row #1 (HTML blob) is removed."
+    : "Set is_line_by_line back to false?";
+  if (!confirm(msg)) { render(); return; }
+  try {
+    if (approved) {
+      const lineCount = (await turso("SELECT COUNT(*) AS c FROM item_translations WHERE category_id=? AND sequence>=1", [catId]))[0].c;
+      if (!lineCount) throw new Error("Cannot approve: this item has no line rows.");
+      const old = await turso("SELECT id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line FROM item_translations WHERE category_id=? AND sequence=0", [catId]);
+      for (const r of old) {
+        await turso("INSERT OR REPLACE INTO item_translations_archive (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
+          [r.id, r.category_id, r.sequence, r.language_title, r.arabic, r.translation, r.transliteration, r.is_visible, r.english, r.is_line_by_line]);
+      }
+      await turso("UPDATE item_translations SET is_line_by_line=1 WHERE category_id=?", [catId]);
+      await turso("DELETE FROM item_translations WHERE category_id=? AND sequence=0", [catId]);
+    } else {
+      await turso("UPDATE item_translations SET is_line_by_line=0 WHERE category_id=?", [catId]);
+      const archived = await turso("SELECT id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line FROM item_translations_archive WHERE category_id=?", [catId]);
+      for (const r of archived) {
+        const exists = await turso("SELECT 1 AS x FROM item_translations WHERE id=?", [r.id]);
+        if (!exists.length) {
+          await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [r.id, r.category_id, r.sequence, r.language_title, r.arabic, r.translation, r.transliteration, r.is_visible, r.english, r.is_line_by_line]);
+        }
+      }
+      if (archived.length) await turso("DELETE FROM item_translations_archive WHERE category_id=?", [catId]);
+    }
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+
+// ---------- settings ----------
+function openSettings() {
+  const c = getCfg();
+  const html = `<div class="modal" id="settingsModal"><div class="modal-card">
+    <h3>Database settings</h3>
+    <label>Turso HTTP URL</label>
+    <input id="cfgUrl" value="${esc(c.url || window.DEFAULT_TURSO_URL || "")}" placeholder="https://your-db.turso.io">
+    <label>Auth token</label>
+    <input id="cfgToken" value="${esc(c.token || "")}" placeholder="paste token">
+    <div><button onclick="saveSettings()">Save</button><button onclick="closeSettings()" style="background:#888">Cancel</button></div>
+    <p style="font-size:12px;color:#666;margin-top:10px">Token is stored only in this browser (localStorage). Never commit it.</p>
+  </div></div>`;
+  document.body.insertAdjacentHTML("beforeend", html);
+}
+function saveSettings() {
+  setCfg({ url: document.getElementById("cfgUrl").value.trim(), token: document.getElementById("cfgToken").value.trim() });
+  closeSettings();
+  loadMeta().then(() => render());
+}
+function closeSettings() { const m = document.getElementById("settingsModal"); if (m) m.remove(); }
+
+// ---------- meta loading ----------
+async function loadMeta() {
+  try {
+    const rows = await turso("SELECT category_id, sequence, is_line_by_line FROM item_translations");
+    ITEM_META = {};
+    for (const r of rows) {
+      const cid = String(r.category_id);
+      if (!ITEM_META[cid]) ITEM_META[cid] = { hasOld: false, hasLines: false, approved: false, lineCount: 0 };
+      const m = ITEM_META[cid];
+      if (r.sequence === 0) m.hasOld = true;
+      if (r.sequence >= 2) { m.hasLines = true; m.lineCount++; }
+      if (r.is_line_by_line) m.approved = true;
+    }
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+// ---------- pending ----------
+function openPending() { go({ type: "pending", id: null }, true); }
+async function renderPending() {
+  let rows = [];
+  try { rows = await turso("SELECT * FROM majmuo_pending_changes WHERE status='pending' ORDER BY COALESCE(category_id,999999), id"); }
+  catch (e) { rows = []; }
+  const groups = {};
+  for (const r of rows) {
+    const key = r.category_id === null ? "new" : String(r.category_id);
+    (groups[key] = groups[key] || []).push(r);
+  }
+  let html = `<h2 class="section-title">Pending changes</h2><div class="section-sub">${rows.length} pending change(s)</div>`;
+  if (!rows.length) html += `<div class="notice">No pending changes. Run the sync script to check majmuo.com.</div>`;
+  for (const key of Object.keys(groups)) {
+    const grp = groups[key];
+    const title = key === "new" ? "New / unmapped duas" : (NODES[key] ? nodeName(NODES[key]) : ("Category " + key));
+    html += `<div class="pending-card"><div class="pending-title">${esc(title)} (${grp.length})</div>`;
+    for (const ch of grp) {
+      html += pendingChangeHtml(ch);
+    }
+    const ids = grp.map(c => c.id).join(",");
+    html += `<div style="margin-top:8px"><button class="btn-save" onclick="applyPending([${ids}])">Apply selected (all in group)</button></div>`;
+    html += `</div>`;
+  }
+  if (rows.length) {
+    const allIds = rows.map(r => r.id).join(",");
+    html += `<div style="margin:12px 0"><button class="btn-save" onclick="applyPending([${allIds}])">Apply all pending</button>
+      <button class="btn-del" onclick="rejectPending([${allIds}])">Reject all pending</button></div>`;
+  }
+  document.getElementById("view").innerHTML = html;
+}
+function pendingChangeHtml(ch) {
+  if (ch.change_type === "new_dua") {
+    let meta = {};
+    try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+    return `<div style="border:1px solid #eee;border-radius:6px;padding:8px;margin:6px 0;background:#fff">
+      <label><input type="checkbox" data-pid="${ch.id}" checked> New dua available: <b>${esc(meta.dua_name_guj || meta.dua_name || ("dua " + ch.dua_id))}</b> (${meta.lines || "?"} lines)${ch.category_id ? " → suggested category " + ch.category_id : ""}</label>
+    </div>`;
+  }
+  const fields = [
+    ["Arabic","old_arabic","new_arabic"],
+    ["Translation","old_translation","new_translation"],
+    ["Transliteration","old_transliteration","new_transliteration"],
+    ["Instruction / info","old_english","new_english"],
+  ];
+  let diff = "";
+  for (const [label, o, n] of fields) {
+    const ov = ch[o], nv = ch[n];
+    if (ov || nv) {
+      diff += `<div class="diff"><div class="oldv"><b>${label} (old):</b><br>${esc(ov || "—")}</div><div class="newv"><b>${label} (new):</b><br>${esc(nv || "—")}</div></div>`;
+    }
+  }
+  const typeLabel = ch.change_type === "update" ? "Update" : (ch.change_type === "add" ? "Add line" : "Delete line");
+  return `<div style="border:1px solid #eee;border-radius:6px;padding:8px;margin:6px 0;background:#fff">
+    <label><input type="checkbox" data-pid="${ch.id}" checked> <b>${typeLabel}</b> ${ch.current_row_id ? "(row " + ch.current_row_id + ")" : ""}</label>
+    ${diff}
+  </div>`;
+}
+async function getSelectedPendingIds() {
+  return Array.from(document.querySelectorAll("input[data-pid]:checked")).map(x => Number(x.getAttribute("data-pid")));
+}
+async function applyPending(ids) {
+  if (!ids || !ids.length) { alert("No changes selected."); return; }
+  if (!confirm("Apply " + ids.length + " selected change(s)?")) return;
+  try {
+    const rows = await turso("SELECT * FROM majmuo_pending_changes WHERE id IN (" + ids.map(()=>"?").join(",") + ")", ids);
+    for (const ch of rows) {
+      if (ch.change_type === "update") {
+        const en = (ch.new_arabic || ch.new_translation || ch.new_transliteration) ? null : ch.new_english;
+        await turso("UPDATE item_translations SET arabic=?, translation=?, transliteration=?, english=? WHERE id=?",
+          [ch.new_arabic, ch.new_translation, ch.new_transliteration, en, ch.current_row_id]);
+      } else if (ch.change_type === "add") {
+        const catId = ch.category_id;
+        const rows2 = await turso("SELECT language_title, is_line_by_line FROM item_translations WHERE category_id=? ORDER BY id LIMIT 1", [catId]);
+        const title = rows2.length ? rows2[0].language_title : "";
+        const maxSeq = (await turso("SELECT COALESCE(MAX(sequence),0) AS m FROM item_translations WHERE category_id=?", [catId]))[0].m;
+        const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
+        const isll = rows2.length && rows2[0].is_line_by_line ? 1 : 0;
+        const en = (ch.new_arabic || ch.new_translation || ch.new_transliteration) ? null : ch.new_english;
+        await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line, majmuo_cont_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+          [maxId + 1, catId, maxSeq + 1, title, ch.new_arabic, ch.new_translation, ch.new_transliteration, 1, en, isll, ch.cont_id]);
+      } else if (ch.change_type === "delete") {
+        await turso("DELETE FROM item_translations WHERE id=? AND sequence<>0", [ch.current_row_id]);
+      }
+      // new_dua: nothing to apply automatically
+      await turso("UPDATE majmuo_pending_changes SET status='applied' WHERE id=?", [ch.id]);
+    }
+    await loadMeta();
+    render();
+    alert("Applied " + ids.length + " change(s).");
+  } catch (e) { alert(e.message || e); }
+}
+async function rejectPending(ids) {
+  if (!ids || !ids.length) return;
+  if (!confirm("Reject " + ids.length + " change(s)?")) return;
+  try {
+    await turso("UPDATE majmuo_pending_changes SET status='rejected' WHERE id IN (" + ids.map(()=>"?").join(",") + ")", ids);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+
+// ---------- search ----------
+document.getElementById("search").addEventListener("input", function () {
+  const q = this.value.trim().toLowerCase();
+  if (!q) { render(); return; }
+  // simple: filter categories by name/id
+  const hits = [];
+  Object.values(NODES).forEach(n => {
+    if (n.parent === null) return;
+    const hay = (n.lang + " " + n.eng + " " + n.id).toLowerCase();
+    if (hay.includes(q)) hits.push(n);
+  });
+  const html = [`<h2 class="section-title">Search results</h2><div class="cat-list">`];
+  hits.slice(0, 80).forEach(n => {
+    html.push(`<button class="cat-row" onclick="openCat(${n.id})"><span class="num">${n.id}</span><span class="txt"><span class="gj">${esc(n.lang)}</span>${n.eng ? `<span class="en">${esc(n.eng)}</span>` : ""}</span><span class="arrow">›</span></button>`);
+  });
+  html.push("</div>");
+  document.getElementById("view").innerHTML = html.join("");
+});
+
+// ---------- init ----------
+async function init() {
+  if (!getCfg().token) {
+    // try default url only
+    openSettings();
+  }
+  await loadMeta();
+  render();
+}
+init();
+EOF
