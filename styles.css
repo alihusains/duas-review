@@ -89,7 +89,9 @@ a.dua-link { color: #1565c0; text-decoration: underline; }
 .btn-edit { background: #eef4f1 !important; border-color: #9cc3b0 !important; color: #114b36 !important; }
 .edit-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 8px 10px; background: #fff; }
 .edit-grid label { display: block; font-size: 11px; color: #666; font-weight: 600; margin-bottom: 3px; }
-.edit-grid textarea { width: 100%; min-height: 60px; font-size: 14px; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font-family: inherit; }
+.edit-grid textarea { width: 100%; min-height: 60px; font-size: 14px; padding: 6px; border: 1px solid #ccc; border-radius: 4px; font-family: "Noto Serif Gujarati", "Noto Naskh Arabic", serif; }
+.edit-grid textarea.ar { direction: rtl; font-size: 17px; font-family: "Noto Naskh Arabic", "Noto Serif Gujarati", serif; }
+.btn-add { background: #eef4f1 !important; border-color: #9cc3b0 !important; color: #114b36 !important; }
 .edit-grid textarea.ar { direction: rtl; font-size: 17px; }
 .row-btns { margin-left: auto; display: flex; gap: 6px; }
 .row-btns button { border: 1px solid #bbb; background: #fff; border-radius: 5px; padding: 2px 8px; font-size: 11px; cursor: pointer; }

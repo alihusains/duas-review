@@ -5,6 +5,7 @@ let mode = "lines";
 let itemTab = "lines";
 let oldField = "arabic";
 let oldMode = "raw";
+let oldEditing = false;
 let editingId = null;
 let ITEM_META = {};   // category_id -> {hasOld, hasLines, approved, lineCount}
 let CURRENT_ITEM = null;
@@ -87,6 +88,13 @@ async function tursoMany(stmts) {
 
 // ---------- helpers ----------
 function esc(s) { return (s || "").replace(/[&<>\"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function normalizeBrackets(s) {
+  if (!s) return s;
+  s = s.replace(/\(\s*/g, "( ").replace(/\s*\)/g, " )");
+  s = s.replace(/\{\s*/g, "{ ").replace(/\s*\}/g, " }");
+  s = s.replace(/\[\s*/g, "[ ").replace(/\s*\]/g, " ]");
+  return s;
+}
 function nodeName(n) { return (n && (n.lang || n.eng)) || ("#" + (n && n.id)); }
 function pathOf(id) {
   const p = []; let cur = NODES[String(id)]; let seen = 0;
@@ -258,7 +266,7 @@ function crumbHtml(state) {
 }
 function go(state, keepMode) {
   stack.push(state);
-  if (!keepMode) { mode = "lines"; itemTab = "lines"; oldField = "arabic"; oldMode = "raw"; editingId = null; }
+  if (!keepMode) { mode = "lines"; itemTab = "lines"; oldField = "arabic"; oldMode = "raw"; editingId = null; oldEditing = false; }
   render();
 }
 function goBack() { if (stack.length > 1) { stack.pop(); render(); } }
@@ -417,6 +425,8 @@ function renderItemView(catId) {
     ["arabic", "translation", "transliteration"].forEach(fld => {
       const fr = document.getElementById("oldFrame-" + fld);
       if (fr) fr.srcdoc = (it.orig || {})[fld] || "";
+      const pr = document.getElementById("oldPreview-" + fld);
+      if (pr) pr.srcdoc = (it.orig || {})[fld] || "";
     });
   }
 }
@@ -454,8 +464,25 @@ function oldViewBlock(it) {
   const labels = { arabic: "Arabic", translation: "Translation", transliteration: "Transliteration" };
   const fields = ["arabic", "translation", "transliteration"];
   const orig = it.orig || {};
+  if (oldEditing && it.hasOld) {
+    return `<div class="old">
+      <span class="tag old-tag">ROW #1 · EDIT HTML</span>
+      <div class="edit-grid" style="grid-template-columns:1fr;margin-top:8px">
+        ${fields.map(f => `<div>
+          <label>${labels[f]}</label>
+          <textarea id="old-${f}" style="min-height:120px;font-family:'Noto Serif Gujarati',serif" oninput="document.getElementById('oldPreview-${f}').srcdoc=this.value">${esc(orig[f] || "")}</textarea>
+          <iframe id="oldPreview-${f}" class="old-frame" sandbox="" style="width:100%;height:220px;margin-top:6px;border:1px solid #ddd;border-radius:6px;background:#fff"></iframe>
+        </div>`).join("")}
+      </div>
+      <div style="margin-top:10px;display:flex;gap:8px;flex-wrap:wrap">
+        <button class="btn-save" onclick="saveOld(${CURRENT_CAT})">Save</button>
+        <button onclick="oldEditing=false;render()">Cancel</button>
+      </div>
+    </div>`;
+  }
   return `<div class="old">
     <span class="tag old-tag">ROW #1 · OLD HTML BLOB</span>
+    ${it.hasOld ? `<div style="margin:8px 0"><button class="btn-edit" onclick="oldEditing=true;render()">Edit row #1 (paste HTML)</button></div>` : ""}
     <div class="old-grid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:8px">
       ${fields.map(f => {
         const raw = orig[f] || "";
@@ -515,6 +542,7 @@ function renderCards(it, catId) {
     return `<div class="card"><div class="card-head">LINE ${i+1}
       <span class="row-btns">
         <button class="btn-edit" onclick="editingId=${l.id};render()">Edit</button>
+        <button class="btn-add" onclick="addRow(${catId}, ${l.id})">+ Add below</button>
         <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
       </span></div>
       <div class="card-body">
@@ -559,10 +587,10 @@ function cmpBlock(it) {
 // ---------- review actions ----------
 async function saveRow(id, catId) {
   try {
-    const ar = document.getElementById("cell-ar-" + id).value.trim() || null;
-    const tr = document.getElementById("cell-tr-" + id).value.trim() || null;
-    const tl = document.getElementById("cell-tl-" + id).value.trim() || null;
-    const en = document.getElementById("cell-en-" + id).value.trim() || null;
+    const ar = normalizeBrackets(document.getElementById("cell-ar-" + id).value.trim()) || null;
+    const tr = normalizeBrackets(document.getElementById("cell-tr-" + id).value.trim()) || null;
+    const tl = normalizeBrackets(document.getElementById("cell-tl-" + id).value.trim()) || null;
+    const en = normalizeBrackets(document.getElementById("cell-en-" + id).value.trim()) || null;
     const finalEn = (ar || tr || tl) ? null : en;
     await turso("UPDATE item_translations SET arabic=?, translation=?, transliteration=?, english=? WHERE id=?", [ar, tr, tl, finalEn, id]);
     editingId = null;
@@ -572,22 +600,45 @@ async function saveRow(id, catId) {
 }
 async function saveBlank(rowId, catId, value) {
   try {
-    const v = value.trim() || null;
+    const v = normalizeBrackets(value.trim()) || null;
     await turso("UPDATE item_translations SET english=? WHERE id=?", [v, rowId]);
     await refreshItem(catId);
     render();
   } catch (e) { alert(e.message || e); }
 }
-async function addRow(catId) {
+async function saveOld(catId) {
   try {
-    const rows = await turso("SELECT language_title, sequence, is_line_by_line FROM item_translations WHERE category_id=? ORDER BY id", [catId]);
+    const it = CURRENT_ITEM;
+    if (!it || !it.item_id) throw new Error("no old row");
+    const ar = normalizeBrackets((document.getElementById("old-arabic").value || "").trim()) || null;
+    const tr = normalizeBrackets((document.getElementById("old-translation").value || "").trim()) || null;
+    const tl = normalizeBrackets((document.getElementById("old-transliteration").value || "").trim()) || null;
+    await turso("UPDATE item_translations SET arabic=?, translation=?, transliteration=? WHERE id=?", [ar, tr, tl, it.item_id]);
+    oldEditing = false;
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function addRow(catId, afterId) {
+  try {
+    const rows = await turso("SELECT id, sequence, is_line_by_line, language_title FROM item_translations WHERE category_id=? ORDER BY sequence, id", [catId]);
     if (!rows.length) throw new Error("category has no item row");
     const title = rows[0].language_title;
-    const maxSeq = Math.max(...rows.map(r => r.sequence || 0));
-    const newSeq = Math.max(maxSeq + 1, 2);
+    const approved = rows.some(r => r.is_line_by_line);
+    let baseSeq;
+    if (afterId) {
+      const r = rows.find(x => x.id === afterId);
+      baseSeq = r ? (r.sequence || 0) : Math.max(...rows.map(x => x.sequence || 0));
+    } else {
+      baseSeq = Math.max(...rows.map(x => x.sequence || 0));
+    }
+    const newSeq = Math.max(baseSeq + 1, 2);
+    const toBump = rows.filter(x => (x.sequence || 0) >= newSeq).sort((a, b) => (b.sequence || 0) - (a.sequence || 0));
+    for (const r of toBump) {
+      await turso("UPDATE item_translations SET sequence=? WHERE id=?", [r.sequence + 1, r.id]);
+    }
     const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
     const newId = maxId + 1;
-    const approved = rows.some(r => r.is_line_by_line);
     await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
       [newId, catId, newSeq, title, null, null, null, 1, null, approved ? 1 : 0]);
     editingId = newId;
