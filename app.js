@@ -10,6 +10,10 @@ let editingId = null;
 let ITEM_META = {};   // category_id -> {hasOld, hasLines, approved, lineCount}
 let CURRENT_ITEM = null;
 let CURRENT_CAT = null;
+let DB_TABLES = null;
+let DB_TABLE = null;
+let DB_PAGE = 0;
+let DB_META_CACHE = {}; // category_id -> meta object or null
 
 // ---------- Turso client ----------
 function getCfg() {
@@ -245,6 +249,7 @@ function render() {
   else if (state.type === "cat") renderCat(state.id);
   else if (state.type === "item") renderItemView(state.id);
   else if (state.type === "pending") renderPending();
+  else if (state.type === "db") renderDb();
   document.getElementById("appTitle").textContent = titleFor(state);
   window.scrollTo(0, 0);
 }
@@ -252,6 +257,7 @@ function titleFor(state) {
   if (state.type === "home") return "દુઆઓ";
   if (state.type === "cat") { const n = NODES[String(state.id)]; return n ? nodeName(n) : "Category"; }
   if (state.type === "pending") return "Pending changes";
+  if (state.type === "db") return "DB viewer";
   const n = NODES[String(state.id)]; return n ? nodeName(n) : "Item";
 }
 function crumbHtml(state) {
@@ -262,6 +268,7 @@ function crumbHtml(state) {
     else parts.push(`<button onclick="openCat(${n.id})">${esc(nodeName(n))}</button>`);
   });
   else if (state.type === "pending") parts.push(`<span>Pending changes</span>`);
+  else if (state.type === "db") parts.push(`<span>DB viewer</span>`);
   return parts.join(" › ");
 }
 function go(state, keepMode) {
@@ -278,6 +285,7 @@ function openCat(id) {
   go({ type: "cat", id });
 }
 function openItem(id) { go({ type: "item", id }); }
+function openDb() { go({ type: "db", id: null }, true); }
 function openPending() { go({ type: "pending", id: null }, true); }
 function setMode(m) { mode = m; render(); }
 function setItemTab(t) { itemTab = t; render(); }
@@ -366,11 +374,60 @@ async function loadItem(catId) {
     blankEn: seq1 ? seq1.english : null,
     approved,
     lines,
-    cmp: lines.length ? buildCmp(old ? old.arabic : null, old ? old.translation : null, old ? old.transliteration : null, lines) : null
+    cmp: lines.length ? buildCmp(old ? old.arabic : null, old ? old.translation : null, old ? old.transliteration : null, lines) : null,
+    meta: null
   };
   // attach cmp missing etc already
   CURRENT_ITEM = item;
+  // load majmuo meta (audio/video/pdf/...) asynchronously; store on item and re-render if still current
+  loadItemMeta(catId, item).then(m => { item.meta = m; if (CURRENT_ITEM === item) render(); }).catch(() => {});
   return item;
+}
+
+async function loadItemMeta(catId, item) {
+  try {
+    if (DB_META_CACHE[String(catId)] !== undefined) {
+      item.meta = DB_META_CACHE[String(catId)];
+      return item.meta;
+    }
+    // find dua_id via cont_id first
+    let duaId = null;
+    const contIds = (item.lines || []).map(l => l.contId).filter(v => v);
+    if (contIds.length) {
+      const r = await turso("SELECT dua_id FROM majmuo_dualines WHERE cont_id=? LIMIT 1", [contIds[0]]);
+      if (r.length) duaId = r[0].dua_id;
+    }
+    if (!duaId) {
+      const r = await turso("SELECT dua_id FROM majmuo_local_map WHERE local_category_id=? ORDER BY score DESC LIMIT 1", [catId]);
+      if (r.length) duaId = r[0].dua_id;
+    }
+    if (!duaId) { DB_META_CACHE[String(catId)] = null; return null; }
+    const rows = await turso("SELECT * FROM majmuo_duas WHERE dua_id=? LIMIT 1", [duaId]);
+    if (!rows.length) { DB_META_CACHE[String(catId)] = null; return null; }
+    const r = rows[0];
+    let audio = null;
+    try { audio = JSON.parse(r.dua_audio || "{}"); } catch (e) { audio = null; }
+    const meta = {
+      dua_id: r.dua_id,
+      name: r.dua_name_guj || r.dua_name || "",
+      name_en: r.dua_name || "",
+      name_ar: r.dua_name_ar || "",
+      reference: r.dua_reference || "",
+      video: r.dua_video || "",
+      pdf: r.dua_pdf || "",
+      tags: r.dua_tags || "",
+      audio: audio,
+      days: r.dua_days || "",
+      dates: r.dua_dates || "",
+      time: r.dua_time || "",
+      thumb: r.thumb || ""
+    };
+    DB_META_CACHE[String(catId)] = meta;
+    return meta;
+  } catch (e) {
+    DB_META_CACHE[String(catId)] = null;
+    return null;
+  }
 }
 
 async function refreshItem(catId) {
@@ -392,6 +449,7 @@ function renderItemView(catId) {
   const tabs = `<div class="tabs">
     <button class="${itemTab === "lines" ? "active" : ""}" onclick="setItemTab('lines')">Line-by-line view</button>
     <button class="${itemTab === "old" ? "active" : ""}" onclick="setItemTab('old')">Old view (row #1)</button>
+    <button class="${itemTab === "meta" ? "active" : ""}" onclick="setItemTab('meta')">Meta</button>
   </div>`;
   const reviewBar = `<div class="review-bar">
     ${it.approved
@@ -404,6 +462,8 @@ function renderItemView(catId) {
   let content = "";
   if (itemTab === "old") {
     content = oldViewBlock(it);
+  } else if (itemTab === "meta") {
+    content = metaViewBlock(it);
   } else {
     content = `${cmpBlock(it)}${it.blank ? blankBlock(it, catId) : ""}${it.lines.length ? `
       <div class="toolbar">
@@ -582,6 +642,35 @@ function cmpBlock(it) {
     </table></div>
     ${missBlocks}
   </div>`;
+}
+
+function metaViewBlock(it) {
+  const m = it.meta;
+  if (!m) return `<div class="notice">Loading meta… or no matched majmuo dua for this item.</div>`;
+  let html = `<div class="meta-view" style="display:grid;gap:12px">`;
+  html += `<div><b>Dua:</b> ${esc(m.name)}${m.name_en && m.name_en !== m.name ? " (" + esc(m.name_en) + ")" : ""}</div>`;
+  if (m.reference) html += `<div><b>Reference:</b> ${esc(m.reference)}</div>`;
+  if (m.tags) html += `<div><b>Tags:</b> ${esc(m.tags)}</div>`;
+  if (m.days) html += `<div><b>Days:</b> ${esc(m.days)}</div>`;
+  if (m.dates) html += `<div><b>Dates:</b> ${esc(m.dates)}</div>`;
+  if (m.time) html += `<div><b>Time:</b> ${esc(m.time)}</div>`;
+  // audio
+  if (m.audio && (m.audio.ar || m.audio.tr)) {
+    html += `<div><b>Audio:</b></div>`;
+    if (m.audio.ar) html += `<div>Arabic: <audio controls src="https://majmuo.com/data/audio/${esc(m.audio.ar)}" style="width:100%"></audio></div>`;
+    if (m.audio.tr) html += `<div>Translation: <audio controls src="https://majmuo.com/data/audio/${esc(m.audio.tr)}" style="width:100%"></audio></div>`;
+  }
+  // video
+  if (m.video) {
+    html += `<div><b>Video:</b> <a href="${esc(m.video)}" target="_blank" rel="noopener">${esc(m.video)}</a></div>`;
+    if (m.thumb) html += `<div><img src="${esc(m.thumb)}" alt="thumb" style="max-width:100%;border-radius:6px" loading="lazy"></div>`;
+  }
+  // pdf
+  if (m.pdf) {
+    html += `<div><b>PDF:</b> <a href="${esc(m.pdf)}" target="_blank" rel="noopener">Open PDF</a></div>`;
+  }
+  html += `</div>`;
+  return html;
 }
 
 // ---------- review actions ----------
@@ -863,6 +952,70 @@ document.getElementById("search").addEventListener("input", function () {
   html.push("</div>");
   document.getElementById("view").innerHTML = html.join("");
 });
+
+// ---------- db viewer ----------
+async function renderDb() {
+  const view = document.getElementById("view");
+  if (!DB_TABLES) {
+    view.innerHTML = `<h2 class="section-title">DB viewer</h2><div class="notice">Loading tables…</div>`;
+    try {
+      const rows = await turso("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");
+      DB_TABLES = rows.map(r => r.name);
+    } catch (e) {
+      view.innerHTML = `<div class="notice">Failed to load tables: ${esc(e.message || e)}</div>`;
+      return;
+    }
+  }
+  if (!DB_TABLE && DB_TABLES.length) DB_TABLE = DB_TABLES[0];
+  let html = `<h2 class="section-title">DB viewer</h2>`;
+  html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center">`;
+  html += `<select id="dbTableSelect" onchange="selectDbTable(this.value)" style="padding:6px;border:1px solid #ccc;border-radius:6px">`;
+  for (const t of DB_TABLES) html += `<option value="${esc(t)}" ${t === DB_TABLE ? "selected" : ""}>${esc(t)}</option>`;
+  html += `</select>`;
+  html += `<button onclick="loadDbPage(0)">Refresh</button>`;
+  html += `</div>`;
+  html += `<div id="dbContent"><div class="notice">Loading…</div></div>`;
+  view.innerHTML = html;
+  loadDbPage(DB_PAGE);
+}
+function selectDbTable(t) { DB_TABLE = t; DB_PAGE = 0; loadDbPage(0); }
+function quoteIdent(name) { return '"' + String(name).replace(/"/g, '""') + '"'; }
+async function loadDbPage(page) {
+  DB_PAGE = page;
+  const container = document.getElementById("dbContent");
+  if (!container) return;
+  container.innerHTML = `<div class="notice">Loading…</div>`;
+  try {
+    const table = DB_TABLE;
+    if (!DB_TABLES || !DB_TABLES.includes(table)) throw new Error("Unknown table");
+    const colsRows = await turso("SELECT name FROM pragma_table_info('" + table.replace(/'/g, "''") + "')");
+    const cols = colsRows.map(r => r.name);
+    const count = (await turso("SELECT COUNT(*) AS c FROM " + quoteIdent(table)))[0].c;
+    const offset = page * DB_PAGE_SIZE;
+    const rows = await turso("SELECT * FROM " + quoteIdent(table) + " LIMIT ? OFFSET ?", [DB_PAGE_SIZE, offset]);
+    const totalPages = Math.max(1, Math.ceil(count / DB_PAGE_SIZE));
+    let h = `<div style="margin-bottom:6px;color:#666;font-size:13px">${count} row(s) · page ${page + 1} of ${totalPages}</div>`;
+    h += `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch"><table style="width:100%;border-collapse:collapse;min-width:600px">`;
+    h += `<thead><tr>${cols.map(c => `<th style="border:1px solid #ddd;background:#f0f0f0;padding:6px 8px;text-align:left;font-size:12px">${esc(c)}</th>`).join("")}</tr></thead>`;
+    h += `<tbody>`;
+    for (const r of rows) {
+      h += `<tr>${cols.map(c => {
+        const v = r[c];
+        const s = v === null ? "NULL" : String(v);
+        const short = s.length > 120 ? s.slice(0, 120) + "…" : s;
+        return `<td style="border:1px solid #ddd;padding:6px 8px;font-size:12px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s)}">${esc(short)}</td>`;
+      }).join("")}</tr>`;
+    }
+    h += `</tbody></table></div>`;
+    h += `<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">`;
+    if (page > 0) h += `<button onclick="loadDbPage(${page - 1})">Prev</button>`;
+    if (page < totalPages - 1) h += `<button onclick="loadDbPage(${page + 1})">Next</button>`;
+    h += `</div>`;
+    container.innerHTML = h;
+  } catch (e) {
+    container.innerHTML = `<div class="notice">Failed: ${esc(e.message || e)}</div>`;
+  }
+}
 
 // ---------- init ----------
 async function init() {
