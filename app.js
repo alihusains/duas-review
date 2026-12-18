@@ -768,6 +768,14 @@ async function renderPending() {
   document.getElementById("view").innerHTML = html;
 }
 function pendingChangeHtml(ch) {
+  if (ch.change_type === "remove_dua") {
+    let meta = {};
+    try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+    return `<div style="border:1px solid #eee;border-radius:6px;padding:8px;margin:6px 0;background:#fff5f4">
+      <label><input type="checkbox" data-pid="${ch.id}" checked> <b>Removed upstream:</b> ${esc(meta.dua_name_guj || meta.dua_name || ("dua " + ch.dua_id))} (dua ${ch.dua_id})${ch.category_id ? " → category " + ch.category_id : ""}</label>
+      <div style="font-size:12px;color:#a33;margin-top:4px">This dua no longer exists on majmuo.com. Review and remove from local DB if needed.</div>
+    </div>`;
+  }
   if (ch.change_type === "new_dua") {
     let meta = {};
     try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
