@@ -11,7 +11,14 @@ let CURRENT_ITEM = null;
 let CURRENT_CAT = null;
 
 // ---------- Turso client ----------
-function getCfg() { try { return JSON.parse(localStorage.getItem("dua_turso_cfg") || "{}"); } catch (e) { return {}; } }
+function getCfg() {
+  try {
+    const c = JSON.parse(localStorage.getItem("dua_turso_cfg") || "{}");
+    if (!c.url) c.url = window.DEFAULT_TURSO_URL || "";
+    if (!c.token) c.token = window.DEFAULT_TURSO_TOKEN || "";
+    return c;
+  } catch (e) { return { url: window.DEFAULT_TURSO_URL || "", token: window.DEFAULT_TURSO_TOKEN || "" }; }
+}
 function setCfg(c) { localStorage.setItem("dua_turso_cfg", JSON.stringify(c)); }
 function pipelineUrl(u) {
   u = (u || "").trim().replace(/\/+$/, "");
@@ -790,8 +797,11 @@ document.getElementById("search").addEventListener("input", function () {
 
 // ---------- init ----------
 async function init() {
+  const c = getCfg();
+  if (window.DEFAULT_TURSO_URL || window.DEFAULT_TURSO_TOKEN) {
+    setCfg({ url: c.url, token: c.token });
+  }
   if (!getCfg().token) {
-    // try default url only
     openSettings();
   }
   await loadMeta();
