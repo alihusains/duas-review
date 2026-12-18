@@ -413,9 +413,11 @@ function renderItemView(catId) {
     ${reviewBar}
     ${content}`;
   document.getElementById("view").innerHTML = html;
-  if (itemTab === "old" && oldMode === "rendered") {
-    const f = document.getElementById("oldFrame");
-    if (f) f.srcdoc = (it.orig || {}).arabic || "";
+  if (itemTab === "old") {
+    ["arabic", "translation", "transliteration"].forEach(fld => {
+      const fr = document.getElementById("oldFrame-" + fld);
+      if (fr) fr.srcdoc = (it.orig || {})[fld] || "";
+    });
   }
 }
 
@@ -451,21 +453,18 @@ function prettyHtml(raw) {
 function oldViewBlock(it) {
   const labels = { arabic: "Arabic", translation: "Translation", transliteration: "Transliteration" };
   const fields = ["arabic", "translation", "transliteration"];
-  const raw = ((it.orig || {})[oldField]) || "";
-  let body = "";
-  if (oldMode === "raw") body = `<pre class="raw">${esc(raw) || "—"}</pre>`;
-  else if (oldMode === "parsed") body = `<pre class="raw">${esc(prettyHtml(raw)) || "—"}</pre>`;
-  else body = raw ? `<iframe id="oldFrame" class="old-frame" sandbox=""></iframe>` : '<div class="notice">This field is empty in row #1.</div>';
+  const orig = it.orig || {};
   return `<div class="old">
     <span class="tag old-tag">ROW #1 · OLD HTML BLOB</span>
-    <div class="toolbar">${fields.map(f => `<button class="${oldField === f ? "active" : ""}" onclick="setOldField('${f}')">${labels[f]}</button>`).join("")}</div>
-    <div class="toolbar">
-      <button class="${oldMode === "raw" ? "active" : ""}" onclick="setOldMode('raw')">Raw HTML</button>
-      <button class="${oldMode === "parsed" ? "active" : ""}" onclick="setOldMode('parsed')">Parsed HTML</button>
-      <button class="${oldMode === "rendered" ? "active" : ""}" onclick="setOldMode('rendered')">Rendered HTML</button>
+    <div class="old-grid" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:8px">
+      ${fields.map(f => {
+        const raw = orig[f] || "";
+        return `<div class="old-col">
+          <div class="old-col-title" style="font-weight:600;margin-bottom:4px">${labels[f]} <span style="color:#888;font-size:12px">(${raw.length} chars)</span></div>
+          ${raw ? `<iframe id="oldFrame-${f}" class="old-frame" sandbox="" style="width:100%;height:360px;border:1px solid #ddd;border-radius:6px;background:#fff"></iframe>` : '<div class="notice">This field is empty in row #1.</div>'}
+        </div>`;
+      }).join("")}
     </div>
-    <div class="meta" style="color:#777;font-size:12px;margin-bottom:6px">${labels[oldField]} · ${raw.length} chars</div>
-    ${body}
   </div>`;
 }
 function blankBlock(it, catId) {
@@ -616,6 +615,16 @@ async function setApproved(catId, approved) {
       for (const r of old) {
         await turso("INSERT OR REPLACE INTO item_translations_archive (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
           [r.id, r.category_id, r.sequence, r.language_title, r.arabic, r.translation, r.transliteration, r.is_visible, r.english, r.is_line_by_line]);
+      }
+      // Row #2 (sequence=1, blank/QA row): remove only if no change was added; otherwise keep it.
+      const seq1 = await turso("SELECT id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line FROM item_translations WHERE category_id=? AND sequence=1", [catId]);
+      for (const r of seq1) {
+        const hasChange = !!(r.english && String(r.english).trim());
+        if (!hasChange) {
+          await turso("INSERT OR REPLACE INTO item_translations_archive (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            [r.id, r.category_id, r.sequence, r.language_title, r.arabic, r.translation, r.transliteration, r.is_visible, r.english, r.is_line_by_line]);
+          await turso("DELETE FROM item_translations WHERE id=?", [r.id]);
+        }
       }
       await turso("UPDATE item_translations SET is_line_by_line=1 WHERE category_id=?", [catId]);
       await turso("DELETE FROM item_translations WHERE category_id=? AND sequence=0", [catId]);
