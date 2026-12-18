@@ -103,5 +103,52 @@ a.dua-link { color: #1565c0; text-decoration: underline; }
 .modal-card { background: #fff; border-radius: 10px; padding: 18px; width: 92%; max-width: 460px; }
 .modal-card input { width: 100%; padding: 8px; margin: 6px 0 10px; border: 1px solid #ccc; border-radius: 6px; }
 .modal-card button { padding: 8px 14px; border: 0; background: #114b36; color: #fff; border-radius: 6px; cursor: pointer; margin-right: 8px; }
-@media (max-width: 700px) { .card-body { grid-template-columns: 1fr; } .card-body > div { border-right: 0; border-bottom: 1px solid #eee; } .old-fields { grid-template-columns: 1fr; } .diff { grid-template-columns: 1fr; } }
+@media (max-width: 700px) {
+  .card-body { grid-template-columns: 1fr; }
+  .card-body > div { border-right: 0; border-bottom: 1px solid #eee; }
+  .old-fields { grid-template-columns: 1fr; }
+  .diff { grid-template-columns: 1fr; }
+  .edit-grid { grid-template-columns: 1fr; }
+  .old-grid { grid-template-columns: 1fr !important; }
+  header { padding: 8px 10px; gap: 6px; }
+  header h1 { font-size: 14px; }
+  header .back, header .home-btn, header .settings-btn, header .pending-btn { padding: 6px 9px; font-size: 12px; }
+  .searchbar { padding: 8px 10px; }
+  .searchbar input { font-size: 16px; padding: 10px 12px; }
+  main { padding: 10px 12px 60px; }
+  .section-title { font-size: 18px; }
+  .cat-row { padding: 14px 6px; font-size: 16px; }
+  .cat-row .txt .gj { font-size: 17px; }
+  .tabs { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .tabs button { padding: 8px 12px; font-size: 13px; white-space: nowrap; }
+  .cmp-table { font-size: 12px; }
+  .cmp-table th, .cmp-table td { padding: 4px 6px; }
+  .review-bar { flex-direction: column; align-items: stretch; gap: 8px; }
+  .review-bar button { width: 100%; padding: 10px; font-size: 14px; }
+  .review-msg { text-align: center; }
+  .toolbar { flex-direction: column; }
+  .toolbar button { width: 100%; padding: 10px; }
+  iframe.old-frame { height: 260px; }
+  .modal-card { width: 96%; padding: 14px; }
+  .modal-card input { font-size: 16px; padding: 10px; }
+  .modal-card button { padding: 10px 14px; font-size: 14px; }
+  .row-btns button { padding: 6px 10px; font-size: 12px; }
+  .card-head { font-size: 12px; padding: 6px 10px; }
+  .card-body > div { padding: 10px; }
+  .edit-grid textarea { min-height: 80px; font-size: 16px; }
+  .add-row-bar { margin-top: 10px; }
+  .add-row-bar button { width: 100%; padding: 10px; font-size: 14px; }
+  .blank-row input { font-size: 16px; padding: 10px; }
+  .miss-list { max-height: 160px; }
+  .sec-grid { grid-template-columns: 1fr; }
+  .sec-card { padding: 14px; }
+}
+
+/* touch-friendly tap targets */
+@media (pointer: coarse) {
+  button { min-height: 40px; }
+  .cat-row { min-height: 48px; }
+}
+
+.add-row-bar { margin-top: 12px; text-align: center; }
 @import url("https://fonts.googleapis.com/css2?family=Noto+Serif+Gujarati:wght@400;600;700&display=swap");

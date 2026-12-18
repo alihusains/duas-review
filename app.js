@@ -402,7 +402,7 @@ function renderItemView(catId) {
         <button class="${mode === "lines" ? "active" : ""}" onclick="setMode('lines')">Line view (app style)</button>
         <button class="${mode === "table" ? "active" : ""}" onclick="setMode('table')">Table view (QA style)</button>
       </div>
-      ${mode === "lines" ? renderCards(it, catId) : renderTable(it, catId)}` : `<div class="notice">This item has the old row only. It has no new majmuo line rows (not matched).</div>`}`;
+      ${mode === "lines" ? renderCards(it, catId) + `<div class="add-row-bar"><button class="btn-edit" onclick="addRow(${catId})">+ Add row</button></div>` : renderTable(it, catId) + `<div class="add-row-bar"><button class="btn-edit" onclick="addRow(${catId})">+ Add row</button></div>`}` : `<div class="notice">This item has the old row only. It has no new majmuo line rows (not matched).</div><div class="add-row-bar"><button class="btn-edit" onclick="addRow(${catId})">+ Add row</button></div>`}`;
   }
   const html = `<div class="item-head">
       <h2>${esc(it.title || nodeName(n))}</h2>
@@ -456,7 +456,7 @@ function oldViewBlock(it) {
   const orig = it.orig || {};
   return `<div class="old">
     <span class="tag old-tag">ROW #1 · OLD HTML BLOB</span>
-    <div class="old-grid" style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:10px;margin-top:8px">
+    <div class="old-grid" style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin-top:8px">
       ${fields.map(f => {
         const raw = orig[f] || "";
         return `<div class="old-col">
@@ -480,7 +480,7 @@ function mBadge(l, col) {
   return l.m[col] ? '<span class="m-tag in">in old</span>' : '<span class="m-tag out">new</span>';
 }
 function renderTable(it, catId) {
-  return `<table style="width:100%;border-collapse:collapse">
+  return `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch"><table style="width:100%;border-collapse:collapse;min-width:600px">
     <thead><tr>${["#","Arabic","Translation","Transliteration","Instruction / info",""].map(h => `<th style="border:1px solid #ddd;background:#f0f0f0;padding:7px 9px;text-align:left;font-size:12px">${h}</th>`).join("")}</tr></thead>
     <tbody>${it.lines.map((l, i) => `<tr>
       <td style="border:1px solid #ddd;padding:7px 9px;text-align:center;color:#666;font-size:12px">${i+1}</td>
@@ -493,7 +493,7 @@ function renderTable(it, catId) {
         <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
       </td>
     </tr>`).join("")}</tbody>
-  </table>`;
+  </table></div>`;
 }
 function rowEditForm(l) {
   return `<div class="edit-grid">
@@ -548,10 +548,10 @@ function cmpBlock(it) {
     <div class="cmp-banner ${contentSame ? "ok" : "bad"}">
       ${contentSame ? "New line rows match old content (Arabic, Translation, Transliteration)." : "New line rows differ from old content. Check the counts and the lines marked NEW."}
     </div>
-    <table class="cmp-table">
+    <div style="overflow-x:auto"><table class="cmp-table">
       <thead><tr><th>Column</th><th>Status</th><th>Old parsed lines</th><th>New lines</th><th>Found in old</th><th>New only</th><th>Old only</th></tr></thead>
       <tbody>${rows}</tbody>
-    </table>
+    </table></div>
     ${missBlocks}
   </div>`;
 }
@@ -584,11 +584,12 @@ async function addRow(catId) {
     if (!rows.length) throw new Error("category has no item row");
     const title = rows[0].language_title;
     const maxSeq = Math.max(...rows.map(r => r.sequence || 0));
+    const newSeq = Math.max(maxSeq + 1, 2);
     const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
     const newId = maxId + 1;
     const approved = rows.some(r => r.is_line_by_line);
     await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
-      [newId, catId, maxSeq + 1, title, null, null, null, 1, null, approved ? 1 : 0]);
+      [newId, catId, newSeq, title, null, null, null, 1, null, approved ? 1 : 0]);
     editingId = newId;
     await refreshItem(catId);
     render();
