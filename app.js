@@ -13,6 +13,7 @@ let CURRENT_CAT = null;
 let DB_TABLES = null;
 let DB_TABLE = null;
 let DB_PAGE = 0;
+const DB_PAGE_SIZE = 50;
 let DB_META_CACHE = {}; // category_id -> meta object or null
 
 // ---------- Turso client ----------
