@@ -15,6 +15,7 @@ let DB_TABLE = null;
 let DB_PAGE = 0;
 const DB_PAGE_SIZE = 50;
 let DB_META_CACHE = {}; // category_id -> meta object or null
+let MEDIA_FILTER = "";
 
 // ---------- Turso client ----------
 function getCfg() {
@@ -236,7 +237,7 @@ function buildCmp(o_ar, o_tr, o_tl, lines) {
     }
     const missing = old[col].filter(t => normText(t) && !newNorm.includes(normText(t)));
     cmp[col] = { same: oldNorm === newNorm, old: old[col].length, new: new_texts.length,
-      matched, added, missing: missing.length, miss: missing.slice(0,60) };
+      matched, added, missing: missing.length, miss: missing };
   }
   return cmp;
 }
@@ -250,6 +251,8 @@ function render() {
   else if (state.type === "cat") renderCat(state.id);
   else if (state.type === "item") renderItemView(state.id);
   else if (state.type === "pending") renderPending();
+  else if (state.type === "review") renderReview();
+  else if (state.type === "media") renderMedia();
   else if (state.type === "db") renderDb();
   document.getElementById("appTitle").textContent = titleFor(state);
   window.scrollTo(0, 0);
@@ -257,7 +260,9 @@ function render() {
 function titleFor(state) {
   if (state.type === "home") return "દુઆઓ";
   if (state.type === "cat") { const n = NODES[String(state.id)]; return n ? nodeName(n) : "Category"; }
-  if (state.type === "pending") return "Pending changes";
+  if (state.type === "pending") return "Sync changes";
+  if (state.type === "review") return "Pending review";
+  if (state.type === "media") return "Media";
   if (state.type === "db") return "DB viewer";
   const n = NODES[String(state.id)]; return n ? nodeName(n) : "Item";
 }
@@ -268,7 +273,9 @@ function crumbHtml(state) {
     if (i === arr.length-1) parts.push(`<span>${esc(nodeName(n))}</span>`);
     else parts.push(`<button onclick="openCat(${n.id})">${esc(nodeName(n))}</button>`);
   });
-  else if (state.type === "pending") parts.push(`<span>Pending changes</span>`);
+  else if (state.type === "pending") parts.push(`<span>Sync changes</span>`);
+  else if (state.type === "review") parts.push(`<span>Pending review</span>`);
+  else if (state.type === "media") parts.push(`<span>Media</span>`);
   else if (state.type === "db") parts.push(`<span>DB viewer</span>`);
   return parts.join(" › ");
 }
@@ -282,12 +289,10 @@ function openHome() { stack = [{ type: "home" }]; render(); }
 function openCat(id) {
   const n = NODES[String(id)];
   if (!n) { alert("Category " + id + " is not in the local database."); return; }
-  if (!n.children.length && ITEM_META[String(id)]) { go({ type: "item", id }); return; }
+  if (!n.children.length && ITEM_META[String(id)]) { openItemView(id); return; }
   go({ type: "cat", id });
 }
-function openItem(id) { go({ type: "item", id }); }
 function openDb() { go({ type: "db", id: null }, true); }
-function openPending() { go({ type: "pending", id: null }, true); }
 function setMode(m) { mode = m; render(); }
 function setItemTab(t) { itemTab = t; render(); }
 function setOldField(f) { oldField = f; render(); }
@@ -355,8 +360,8 @@ async function loadItem(catId) {
     [catId]);
   let old = rows.find(r => r.sequence === 0) || null;
   const seq1 = rows.find(r => r.sequence === 1) || null;
-  const lines = rows.filter(r => r.sequence >= 2).map(r => ({
-    id: r.id, seq: r.sequence, ar: r.arabic, tr: r.translation, tl: r.transliteration, en: r.english,
+  const lines = rows.filter(r => r.sequence >= 1).map(r => ({
+    id: r.id, seq: r.sequence, isRow2: r.sequence === 1, ar: r.arabic, tr: r.translation, tl: r.transliteration, en: r.english,
     contId: r.majmuo_cont_id
   }));
   let item_id = old ? old.id : (rows.length ? rows[0].id : null);
@@ -366,6 +371,7 @@ async function loadItem(catId) {
     title = r.length ? (r[0].language_title || "") : "";
   }
   const approved = !!(old && old.is_line_by_line) || rows.some(r => r.is_line_by_line);
+  const cmpLines = lines.filter(l => !l.isRow2);
   const item = {
     item_id, title,
     orig: old ? { arabic: old.arabic, translation: old.translation, transliteration: old.transliteration, english: old.english } : { arabic: null, translation: null, transliteration: null, english: null },
@@ -375,7 +381,7 @@ async function loadItem(catId) {
     blankEn: seq1 ? seq1.english : null,
     approved,
     lines,
-    cmp: lines.length ? buildCmp(old ? old.arabic : null, old ? old.translation : null, old ? old.transliteration : null, lines) : null,
+    cmp: cmpLines.length ? buildCmp(old ? old.arabic : null, old ? old.translation : null, old ? old.transliteration : null, cmpLines) : null,
     meta: null
   };
   // attach cmp missing etc already
@@ -466,7 +472,7 @@ function renderItemView(catId) {
   } else if (itemTab === "meta") {
     content = metaViewBlock(it);
   } else {
-    content = `${cmpBlock(it)}${it.blank ? blankBlock(it, catId) : ""}${it.lines.length ? `
+    content = `${cmpBlock(it)}${it.lines.length ? `
       <div class="toolbar">
         <button class="${mode === "lines" ? "active" : ""}" onclick="setMode('lines')">Line view (app style)</button>
         <button class="${mode === "table" ? "active" : ""}" onclick="setMode('table')">Table view (QA style)</button>
@@ -476,7 +482,7 @@ function renderItemView(catId) {
   const html = `<div class="item-head">
       <h2>${esc(it.title || nodeName(n))}</h2>
       <div class="en">${esc(n.eng)}</div>
-      <div class="meta">category_id ${catId} · item id ${it.item_id} · rows returned: ${it.hasOld ? "1 old" : "no old"}${it.blank ? " + 1 blank" : ""}${it.lines.length ? " + " + it.lines.length + " majmuo lines" : ""}</div>
+      <div class="meta">category_id ${catId} · item id ${it.item_id} · rows returned: ${it.hasOld ? "1 old" : "no old"}${it.lines.filter(l => !l.isRow2).length ? " + " + it.lines.filter(l => !l.isRow2).length + " lines" : ""}</div>
     </div>
     ${tabs}
     ${reviewBar}
@@ -497,17 +503,6 @@ async function openItemView(catId) {
   await refreshItem(catId);
   go({ type: "item", id: catId }, false);
 }
-
-// override openCat item handling
-const _openCat = openCat;
-function openCat2(id) {
-  const n = NODES[String(id)];
-  if (!n) { alert("Category " + id + " is not in the local database."); return; }
-  if (!n.children.length && ITEM_META[String(id)]) { openItemView(id); return; }
-  go({ type: "cat", id });
-}
-// replace global openCat
-window.openCat = openCat2;
 
 async function openItem(id) { await openItemView(id); }
 
@@ -555,32 +550,27 @@ function oldViewBlock(it) {
     </div>
   </div>`;
 }
-function blankBlock(it, catId) {
-  const bid = it.blankId;
-  return `<div class="blank-row">
-    <span class="tag blank-tag">ROW #2 · BLANK</span>
-    <input value="${esc(it.blankEn || "")}" placeholder="Type an extra instruction, then press Tab/Enter to save"
-      onchange="saveBlank(${bid}, ${catId}, this.value)" />
-  </div>`;
-}
 function mBadge(l, col) {
   if (!l.m || l.m[col] === undefined) return "";
   return l.m[col] ? '<span class="m-tag in">in old</span>' : '<span class="m-tag out">new</span>';
 }
 function renderTable(it, catId) {
+  let ln = 0;
   return `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch"><table style="width:100%;border-collapse:collapse;min-width:600px">
     <thead><tr>${["#","Arabic","Translation","Transliteration","Instruction / info",""].map(h => `<th style="border:1px solid #ddd;background:#f0f0f0;padding:7px 9px;text-align:left;font-size:12px">${h}</th>`).join("")}</tr></thead>
-    <tbody>${it.lines.map((l, i) => `<tr>
-      <td style="border:1px solid #ddd;padding:7px 9px;text-align:center;color:#666;font-size:12px">${i+1}</td>
+    <tbody>${it.lines.map((l, i) => { const label = l.isRow2 ? "R2" : String(++ln); return `<tr>
+      <td style="border:1px solid #ddd;padding:7px 9px;text-align:center;color:#666;font-size:12px">${label}</td>
       <td style="border:1px solid #ddd;padding:7px 9px;direction:rtl;font-size:18px;line-height:1.9" class="${l.ar?"":"empty"}">${esc(l.ar) || "—"}${mBadge(l,"ar")}</td>
       <td style="border:1px solid #ddd;padding:7px 9px;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.tr?"":"empty"}">${esc(l.tr) || "—"}${mBadge(l,"tr")}</td>
       <td style="border:1px solid #ddd;padding:7px 9px;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.tl?"":"empty"}">${esc(l.tl) || "—"}${mBadge(l,"tl")}</td>
       <td style="border:1px solid #ddd;padding:7px 9px;background:#fffbe6;font-family:'Noto Serif Gujarati',serif;line-height:1.8" class="${l.en?"":"empty"}">${esc(l.en) || "—"}${mBadge(l,"en")}</td>
       <td style="border:1px solid #ddd;padding:5px 6px;white-space:nowrap">
         <button class="btn-edit" onclick="editingId=${l.id};render()">Edit</button>
+        <button class="btn-add" onclick="addRowAbove(${catId}, ${l.id})" title="Insert a new row above this one">&#8593;</button>
+        <button class="btn-add" onclick="addRow(${catId}, ${l.id})" title="Insert a new row below this one">&#8595;</button>
         <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
       </td>
-    </tr>`).join("")}</tbody>
+    </tr>`; }).join("")}</tbody>
   </table></div>`;
 }
 function rowEditForm(l) {
@@ -592,18 +582,21 @@ function rowEditForm(l) {
   </div>`;
 }
 function renderCards(it, catId) {
+  let ln = 0;
   return it.lines.map((l, i) => {
+    const label = l.isRow2 ? "ROW #2" : "LINE " + (++ln);
     if (editingId === l.id) {
-      return `<div class="card"><div class="card-head">LINE ${i+1} · EDITING
+      return `<div class="card"><div class="card-head">${label} · EDITING
         <span class="row-btns">
           <button class="btn-save" onclick="saveRow(${l.id}, ${catId})">Save</button>
           <button onclick="editingId=null;render()">Cancel</button>
         </span></div>${rowEditForm(l)}</div>`;
     }
-    return `<div class="card"><div class="card-head">LINE ${i+1}
+    return `<div class="card"><div class="card-head">${label}
       <span class="row-btns">
         <button class="btn-edit" onclick="editingId=${l.id};render()">Edit</button>
-        <button class="btn-add" onclick="addRow(${catId}, ${l.id})">+ Add below</button>
+        <button class="btn-add" onclick="addRowAbove(${catId}, ${l.id})" title="Insert a new row above this one">&#8593; Add above</button>
+        <button class="btn-add" onclick="addRow(${catId}, ${l.id})" title="Insert a new row below this one">&#8595; Add below</button>
         <button class="btn-del" onclick="deleteRow(${l.id}, ${catId})">Delete</button>
       </span></div>
       <div class="card-body">
@@ -629,9 +622,8 @@ function cmpBlock(it) {
   }).join("");
   const missBlocks = cols.filter(col => c[col].missing > 0).map(col => {
     const x = c[col];
-    const more = x.missing > x.miss.length ? `<div style="color:#888;font-size:12px">…and ${x.missing - x.miss.length} more</div>` : "";
     return `<details class="miss"><summary>${labels[col]}: ${x.missing} old line(s) not found in new lines</summary>
-      <ul class="miss-list">${x.miss.map(t => `<li>${esc(t)}</li>`).join("")}</ul>${more}</details>`;
+      <ul class="miss-list">${x.miss.map(t => `<li>${esc(t)}</li>`).join("")}</ul></details>`;
   }).join("");
   return `<div class="cmp-box">
     <div class="cmp-banner ${contentSame ? "ok" : "bad"}">
@@ -688,14 +680,6 @@ async function saveRow(id, catId) {
     render();
   } catch (e) { alert(e.message || e); }
 }
-async function saveBlank(rowId, catId, value) {
-  try {
-    const v = normalizeBrackets(value.trim()) || null;
-    await turso("UPDATE item_translations SET english=? WHERE id=?", [v, rowId]);
-    await refreshItem(catId);
-    render();
-  } catch (e) { alert(e.message || e); }
-}
 async function saveOld(catId) {
   try {
     const it = CURRENT_ITEM;
@@ -723,10 +707,26 @@ async function addRow(catId, afterId) {
       baseSeq = Math.max(...rows.map(x => x.sequence || 0));
     }
     const newSeq = Math.max(baseSeq + 1, 2);
-    const toBump = rows.filter(x => (x.sequence || 0) >= newSeq).sort((a, b) => (b.sequence || 0) - (a.sequence || 0));
-    for (const r of toBump) {
-      await turso("UPDATE item_translations SET sequence=? WHERE id=?", [r.sequence + 1, r.id]);
-    }
+    await turso("UPDATE item_translations SET sequence=sequence+1 WHERE category_id=? AND sequence>=?", [catId, newSeq]);
+    const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
+    const newId = maxId + 1;
+    await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
+      [newId, catId, newSeq, title, null, null, null, 1, null, approved ? 1 : 0]);
+    editingId = newId;
+    await refreshItem(catId);
+    render();
+  } catch (e) { alert(e.message || e); }
+}
+async function addRowAbove(catId, beforeId) {
+  try {
+    const rows = await turso("SELECT id, sequence, is_line_by_line, language_title FROM item_translations WHERE category_id=? ORDER BY sequence, id", [catId]);
+    if (!rows.length) throw new Error("category has no item row");
+    const target = rows.find(x => x.id === beforeId);
+    if (!target) throw new Error("row not found");
+    const title = rows[0].language_title;
+    const approved = rows.some(r => r.is_line_by_line);
+    const newSeq = Math.max(target.sequence || 0, 1);
+    await turso("UPDATE item_translations SET sequence=sequence+1 WHERE category_id=? AND sequence>=?", [catId, newSeq]);
     const maxId = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
     const newId = maxId + 1;
     await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -761,7 +761,7 @@ async function setApproved(catId, approved) {
       // Row #2 (sequence=1, blank/QA row): remove only if no change was added; otherwise keep it.
       const seq1 = await turso("SELECT id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line FROM item_translations WHERE category_id=? AND sequence=1", [catId]);
       for (const r of seq1) {
-        const hasChange = !!(r.english && String(r.english).trim());
+        const hasChange = ["english","arabic","translation","transliteration"].some(f => r[f] && String(r[f]).trim());
         if (!hasChange) {
           await turso("INSERT OR REPLACE INTO item_translations_archive (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line) VALUES (?,?,?,?,?,?,?,?,?,?)",
             [r.id, r.category_id, r.sequence, r.language_title, r.arabic, r.translation, r.transliteration, r.is_visible, r.english, r.is_line_by_line]);
@@ -828,6 +828,8 @@ async function loadMeta() {
 
 // ---------- pending ----------
 function openPending() { go({ type: "pending", id: null }, true); }
+function openReview() { go({ type: "review", id: null }, true); }
+function openMedia() { go({ type: "media", id: null }, true); }
 async function renderPending() {
   let rows = [];
   try { rows = await turso("SELECT * FROM majmuo_pending_changes WHERE status='pending' ORDER BY COALESCE(category_id,999999), id"); }
@@ -846,13 +848,14 @@ async function renderPending() {
     for (const ch of grp) {
       html += pendingChangeHtml(ch);
     }
-    const ids = grp.map(c => c.id).join(",");
-    html += `<div style="margin-top:8px"><button class="btn-save" onclick="applyPending([${ids}])">Apply selected (all in group)</button></div>`;
+    html += `<div style="margin-top:8px"><button class="btn-save" onclick="applyPending(getSelectedPendingIds(this))">Apply selected</button> <button class="btn-del" onclick="rejectPending(getSelectedPendingIds(this))">Reject selected</button></div>`;
     html += `</div>`;
   }
   if (rows.length) {
     const allIds = rows.map(r => r.id).join(",");
-    html += `<div style="margin:12px 0"><button class="btn-save" onclick="applyPending([${allIds}])">Apply all pending</button>
+    html += `<div style="margin:12px 0"><button class="btn-save" onclick="applyPending(getSelectedPendingIds(this))">Apply selected</button>
+      <button class="btn-save" onclick="applyPending([${allIds}])">Apply all pending</button>
+      <button class="btn-del" onclick="rejectPending(getSelectedPendingIds(this))">Reject selected</button>
       <button class="btn-del" onclick="rejectPending([${allIds}])">Reject all pending</button></div>`;
   }
   document.getElementById("view").innerHTML = html;
@@ -892,8 +895,10 @@ function pendingChangeHtml(ch) {
     ${diff}
   </div>`;
 }
-async function getSelectedPendingIds() {
-  return Array.from(document.querySelectorAll("input[data-pid]:checked")).map(x => Number(x.getAttribute("data-pid")));
+function getSelectedPendingIds(scopeEl) {
+  const card = scopeEl && scopeEl.closest ? scopeEl.closest(".pending-card") : null;
+  const root = card || document;
+  return Array.from(root.querySelectorAll("input[data-pid]:checked")).map(x => Number(x.getAttribute("data-pid")));
 }
 async function applyPending(ids) {
   if (!ids || !ids.length) { alert("No changes selected."); return; }
@@ -927,12 +932,132 @@ async function applyPending(ids) {
   } catch (e) { alert(e.message || e); }
 }
 async function rejectPending(ids) {
-  if (!ids || !ids.length) return;
+  if (!ids || !ids.length) { alert("No changes selected."); return; }
   if (!confirm("Reject " + ids.length + " change(s)?")) return;
   try {
     await turso("UPDATE majmuo_pending_changes SET status='rejected' WHERE id IN (" + ids.map(()=>"?").join(",") + ")", ids);
     render();
   } catch (e) { alert(e.message || e); }
+}
+
+// ---------- pending review queue (items with old + new data) ----------
+async function renderReview() {
+  const view = document.getElementById("view");
+  view.innerHTML = `<div class="notice">Loading review queue…</div>`;
+  let rows;
+  try {
+    rows = await turso(
+      "SELECT category_id, " +
+      "MAX(CASE WHEN sequence=0 THEN 1 ELSE 0 END) AS has_old, " +
+      "SUM(CASE WHEN sequence>=2 THEN 1 ELSE 0 END) AS line_count, " +
+      "MAX(is_line_by_line) AS approved " +
+      "FROM item_translations GROUP BY category_id"
+    );
+  } catch (e) {
+    view.innerHTML = `<div class="notice">Failed to load review queue: ${esc(e.message || e)}</div>`;
+    return;
+  }
+  const ready = rows.filter(r => Number(r.has_old) === 1 && Number(r.line_count) > 0 && !Number(r.approved))
+    .sort((a, b) => a.category_id - b.category_id);
+  const oldOnly = rows.filter(r => Number(r.has_old) === 1 && Number(r.line_count) === 0);
+  const done = rows.filter(r => Number(r.approved) === 1);
+  let html = `<h2 class="section-title">Pending review</h2>`;
+  html += `<div class="section-sub"><b>${ready.length}</b> item(s) have new lines + the old row and await review · `
+        + `<b>${oldOnly.length}</b> still old-only (not converted) · <b>${done.length}</b> approved</div>`;
+  if (!ready.length) {
+    html += `<div class="notice">Nothing pending. Items show up here once line-by-line rows exist alongside their old row.</div>`;
+  } else {
+    html += `<div class="cat-list">`;
+    for (const r of ready) {
+      const n = NODES[String(r.category_id)];
+      const name = n ? nodeName(n) : ("Category " + r.category_id);
+      const eng = n && n.eng ? n.eng : "";
+      html += `<div class="review-row">
+        <div class="txt">
+          <span class="num">${r.category_id}</span>
+          <span class="gj">${esc(name)}</span>
+          ${eng ? `<span class="en">${esc(eng)}</span>` : ""}
+          <span class="cnt2">${r.line_count} new line(s) + old row</span>
+        </div>
+        <div class="row-btns">
+          <button class="btn-edit" onclick="openItemView(${r.category_id})">Open &amp; review</button>
+          <button class="btn-approve" onclick="setApproved(${r.category_id}, true)">Approve</button>
+        </div>
+      </div>`;
+    }
+    html += `</div>`;
+  }
+  view.innerHTML = html;
+}
+
+// ---------- media tab (audio / video URLs with copy) ----------
+function setMediaFilter(v) { MEDIA_FILTER = v; renderMedia(); }
+function mediaUrlLine(label, url) {
+  return `<div class="media-url">
+    <span class="media-label">${esc(label)}</span>
+    <a class="media-link" href="${esc(url)}" target="_blank" rel="noopener">${esc(url)}</a>
+    <button class="btn-copy" data-url="${esc(url)}" onclick="copyUrl(this.dataset.url, this)">Copy</button>
+  </div>`;
+}
+function copyUrl(url, btn) {
+  const done = () => { const o = btn.textContent; btn.textContent = "Copied!"; setTimeout(() => { btn.textContent = o; }, 1200); };
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(url).then(done).catch(() => { prompt("Copy this URL:", url); });
+  } else { prompt("Copy this URL:", url); }
+}
+async function renderMedia() {
+  const view = document.getElementById("view");
+  view.innerHTML = `<div class="notice">Loading media…</div>`;
+  let cats, duas;
+  try {
+    cats = await turso(
+      "SELECT id, lang_name, english_name, audio_url, video_url FROM categories " +
+      "WHERE coalesce(audio_url,'')<>'' OR coalesce(video_url,'')<>'' ORDER BY id"
+    );
+    duas = await turso(
+      "SELECT m.local_category_id AS cat_id, d.dua_id, d.dua_name, d.dua_name_guj, d.dua_audio, d.dua_video " +
+      "FROM majmuo_local_map m JOIN majmuo_duas d ON d.dua_id = m.dua_id " +
+      "WHERE coalesce(d.dua_audio,'')<>'' OR coalesce(d.dua_video,'')<>'' " +
+      "ORDER BY m.local_category_id, d.dua_id"
+    );
+  } catch (e) {
+    view.innerHTML = `<div class="notice">Failed to load media: ${esc(e.message || e)}</div>`;
+    return;
+  }
+  const f = MEDIA_FILTER.trim().toLowerCase();
+  const match = (...names) => !f || names.some(n => (n || "").toLowerCase().includes(f));
+  let catHtml = "", duaHtml = "", catCount = 0, duaCount = 0;
+  for (const c of cats) {
+    if (!match(c.lang_name, c.english_name)) continue;
+    catCount++;
+    catHtml += `<div class="media-row">
+      <div class="media-name"><span class="gj">${esc(c.lang_name)}</span>${c.english_name ? ` <span class="en">${esc(c.english_name)}</span>` : ""} <span class="mut">cat #${c.id}</span></div>`;
+    if (c.audio_url) catHtml += mediaUrlLine("Audio", c.audio_url);
+    if (c.video_url) catHtml += mediaUrlLine("Video", c.video_url);
+    catHtml += `</div>`;
+  }
+  for (const d of duas) {
+    let audio = null;
+    try { audio = JSON.parse(d.dua_audio || "{}"); } catch (e) {}
+    const nameGuj = d.dua_name_guj || d.dua_name || "";
+    const nameEn = d.dua_name || "";
+    if (!match(nameGuj, nameEn)) continue;
+    duaCount++;
+    duaHtml += `<div class="media-row">
+      <div class="media-name"><span class="gj">${esc(nameGuj)}</span>${nameEn && nameEn !== nameGuj ? ` <span class="en">${esc(nameEn)}</span>` : ""} <span class="mut">dua #${d.dua_id}${d.cat_id ? " → cat " + d.cat_id : ""}</span></div>`;
+    if (audio && audio.ar) duaHtml += mediaUrlLine("Audio (Arabic)", "https://majmuo.com/data/audio/" + audio.ar);
+    if (audio && audio.tr) duaHtml += mediaUrlLine("Audio (Translation)", "https://majmuo.com/data/audio/" + audio.tr);
+    if (d.dua_video) duaHtml += mediaUrlLine("Video", d.dua_video);
+    duaHtml += `</div>`;
+  }
+  let html = `<h2 class="section-title">Media</h2>`;
+  html += `<div class="section-sub">Audio &amp; video URLs — copy a URL to reuse it (e.g. to add audio to an item).</div>`;
+  html += `<div class="searchbar" style="margin:8px 0"><input id="mediaFilter" type="search" placeholder="Filter by name…" value="${esc(MEDIA_FILTER)}" oninput="setMediaFilter(this.value)"></div>`;
+  html += `<div class="section-sub"><b>${catCount}</b> categories with media · <b>${duaCount}</b> majmuo duas with media</div>`;
+  if (catCount) html += `<h3 class="media-h">Category media</h3>` + catHtml;
+  if (duaCount) html += `<h3 class="media-h">Majmuo dua media</h3>` + duaHtml;
+  if (!catCount && !duaCount) html += `<div class="notice">No media matches the filter.</div>`;
+  view.innerHTML = html;
 }
 
 // ---------- search ----------
@@ -1003,8 +1128,7 @@ async function loadDbPage(page) {
       h += `<tr>${cols.map(c => {
         const v = r[c];
         const s = v === null ? "NULL" : String(v);
-        const short = s.length > 120 ? s.slice(0, 120) + "…" : s;
-        return `<td style="border:1px solid #ddd;padding:6px 8px;font-size:12px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(s)}">${esc(short)}</td>`;
+        return `<td style="border:1px solid #ddd;padding:6px 8px;font-size:12px;white-space:pre-wrap;word-break:break-word;vertical-align:top">${esc(s)}</td>`;
       }).join("")}</tr>`;
     }
     h += `</tbody></table></div>`;
@@ -1031,4 +1155,3 @@ async function init() {
   render();
 }
 init();
-EOF
