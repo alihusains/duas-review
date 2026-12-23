@@ -1,0 +1,98 @@
+name: Build app database
+
+# Builds the app-ready SQLite (v2 + events + Quran layer) from the live
+# Turso review DB, regenerates the review UI's data.js tree, verifies the
+# result, and commits/ publishes the rolling app-db release.
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: "Publish/refresh the rolling app-db release"
+        type: boolean
+        default: true
+
+concurrency:
+  group: build-app-db
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout app DB source (Quran layer + legacy rows)
+        uses: actions/checkout@v4
+        with:
+          repository: alihusains/dnaweb
+          path: dnaweb-src
+          sparse-checkout: mobile/database
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Regenerate review data.js from Turso
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: python3 build_web.py --turso
+
+      - name: Build app database from Turso
+        env:
+          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
+          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+        run: >
+          python3 build_app_db.py
+          --out app_db/app.sqlite
+          --quran-db dnaweb-src/mobile/database/database.sqlite
+
+      - name: Verify app database
+        run: python3 app_db/verify_app_db.py app_db/app.sqlite
+
+      - name: Detect changes
+        run: |
+          if git diff --quiet -- data.js app_db; then
+            echo "CHANGED=0" >> "$GITHUB_ENV"
+          else
+            echo "CHANGED=1" >> "$GITHUB_ENV"
+          fi
+
+      - name: Checksum and metadata
+        run: |
+          cd app_db
+          sha256sum app.sqlite > app.sqlite.sha256
+          echo "DB_SIZE=$(stat -c%s app.sqlite)" >> "$GITHUB_ENV"
+          echo "DB_SHA=$(cut -d ' ' -f1 app.sqlite.sha256)" >> "$GITHUB_ENV"
+          GENERATED_AT=$(TZ=Asia/Dubai date '+%d-%m-%Y %H:%M:%S GMT+4')
+          jq -n \
+            --arg generated_at "$GENERATED_AT" \
+            --argjson size "$DB_SIZE" \
+            --arg sha "$DB_SHA" \
+            '{generated_at: $generated_at,
+              files: {sqlite: {name: "app.sqlite", size: $size, sha256: $sha}}}' \
+            > metadata.json
+
+      - name: Commit changes
+        if: env.CHANGED == '1'
+        run: |
+          git config --global user.name 'github-actions[bot]'
+          git config --global user.email 'github-actions[bot]@users.noreply.github.com'
+          git add data.js app_db
+          git diff --cached --quiet || (git commit -m "chore: daily app database build" && git push)
+
+      - name: Rolling release
+        if: ${{ inputs.create_release == true || github.event_name == 'schedule' }}
+        run: |
+          gh release delete app-db-latest --yes --cleanup-tag 2>/dev/null || true
+          gh release create app-db-latest \
+            app_db/app.sqlite app_db/metadata.json \
+            --title "App database (latest)" \
+            --notes "Built from the live Turso dna-review DB. v2 + events + Quran layer (q_meta/q_ayah/q_tafsir + quran_final)."
