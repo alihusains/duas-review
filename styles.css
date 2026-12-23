@@ -156,7 +156,7 @@ a.dua-link { color: #1565c0; text-decoration: underline; }
 @import url("https://fonts.googleapis.com/css2?family=Noto+Serif+Gujarati:wght@400;600;700&display=swap");
 
 /* ---------- pending review queue + media tab (added 2026-12-20) ---------- */
-header .media-btn, header .sync-btn { border: 0; background: rgba(255,255,255,.15); color: #fff; border-radius: 8px; padding: 7px 11px; font-size: 14px; cursor: pointer; }
+header .media-btn, header .sync-btn, header .history-btn { border: 0; background: rgba(255,255,255,.15); color: #fff; border-radius: 8px; padding: 7px 11px; font-size: 14px; cursor: pointer; }
 .review-row { display: flex; align-items: center; gap: 10px; width: 100%; border-bottom: 1px solid #eee; background: #fff; padding: 12px 8px; font-size: 15px; flex-wrap: wrap; }
 .review-row .txt { flex: 1; min-width: 200px; }
 .review-row .num { color: #999; font-size: 12px; margin-right: 6px; }
@@ -178,5 +178,13 @@ header .media-btn, header .sync-btn { border: 0; background: rgba(255,255,255,.1
 .btn-copy:hover { background: #dcebe4; }
 .media-h { margin: 18px 0 6px; font-size: 16px; color: #114b36; }
 .blank-row .btn-save { flex: none; }
+.hist-row { display: flex; align-items: center; gap: 10px; width: 100%; border-bottom: 1px solid #eee; background: #fff; padding: 10px 8px; }
+.hist-name { border: 0; background: none; text-align: left; cursor: pointer; font-size: 15px; flex: 1; min-width: 0; padding: 0; color: #1c1c1c; }
+.hist-name .gj { font-weight: 600; }
+.hist-name:hover .gj { text-decoration: underline; }
+.hist-row .badge { margin-left: 6px; }
+.hist-level { color: #666; font-size: 12.5px; flex: none; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; direction: rtl; }
+.hist-details { border-bottom: 1px solid #eee; background: #fafafa; padding: 10px 12px; font-size: 13px; }
+.hist-field { margin: 4px 0; color: #555; }
 .saved-tag { color: #1a7f4b; font-weight: 700; font-size: 13px; }
 .row-btns { flex-wrap: wrap; }

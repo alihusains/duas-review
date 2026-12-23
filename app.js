@@ -267,6 +267,7 @@ function render() {
   else if (state.type === "review") renderReview();
   else if (state.type === "media") renderMedia();
   else if (state.type === "db") renderDb();
+  else if (state.type === "history") renderHistory();
   document.getElementById("appTitle").textContent = titleFor(state);
   window.scrollTo(0, 0);
 }
@@ -277,6 +278,7 @@ function titleFor(state) {
   if (state.type === "review") return "Pending review";
   if (state.type === "media") return "Media";
   if (state.type === "db") return "DB viewer";
+  if (state.type === "history") return "History";
   const n = NODES[String(state.id)]; return n ? nodeName(n) : "Item";
 }
 function crumbHtml(state) {
@@ -290,6 +292,7 @@ function crumbHtml(state) {
   else if (state.type === "review") parts.push(`<span>Pending review</span>`);
   else if (state.type === "media") parts.push(`<span>Media</span>`);
   else if (state.type === "db") parts.push(`<span>DB viewer</span>`);
+  else if (state.type === "history") parts.push(`<span>History</span>`);
   return parts.join(" › ");
 }
 function go(state, keepMode) {
@@ -843,6 +846,7 @@ async function loadMeta() {
 function openPending() { go({ type: "pending", id: null }, true); }
 function openReview() { go({ type: "review", id: null }, true); }
 function openMedia() { go({ type: "media", id: null }, true); }
+function openHistory() { go({ type: "history", id: null }, true); }
 async function renderPending() {
   let rows = [];
   try { rows = await turso("SELECT * FROM majmuo_pending_changes WHERE status='pending' ORDER BY COALESCE(category_id,999999), id"); }
@@ -918,7 +922,10 @@ async function applyPending(ids) {
   if (!confirm("Apply " + ids.length + " selected change(s)?")) return;
   try {
     const rows = await turso("SELECT * FROM majmuo_pending_changes WHERE id IN (" + ids.map(()=>"?").join(",") + ")", ids);
+    const newDuas = rows.filter(ch => ch.change_type === "new_dua");
+    let applied = 0;
     for (const ch of rows) {
+      if (ch.change_type === "new_dua") continue; // placement is asked below
       if (ch.change_type === "update") {
         const en = (ch.new_arabic || ch.new_translation || ch.new_transliteration) ? null : ch.new_english;
         await turso("UPDATE item_translations SET arabic=?, translation=?, transliteration=?, english=? WHERE id=?",
@@ -936,13 +943,86 @@ async function applyPending(ids) {
       } else if (ch.change_type === "delete") {
         await turso("DELETE FROM item_translations WHERE id=? AND sequence<>0", [ch.current_row_id]);
       }
-      // new_dua: nothing to apply automatically
       await turso("UPDATE majmuo_pending_changes SET status='applied' WHERE id=?", [ch.id]);
+      applied++;
+    }
+    for (const ch of newDuas) {
+      const parentId = await askPlacement(ch);
+      if (parentId) { await placeNewDua(ch, parentId); applied++; }
     }
     await loadMeta();
     render();
-    alert("Applied " + ids.length + " change(s).");
+    alert("Applied " + applied + " change(s)." + (applied < rows.length ? " Skipped new dua(s) stay pending." : ""));
   } catch (e) { alert(e.message || e); }
+}
+let PLACE_RESOLVE = null;
+function pathLabel(id) {
+  return pathOf(id).map(n => nodeName(n)).join(" › ");
+}
+function askPlacement(ch) {
+  let meta = {}; try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+  const suggested = ch.category_id || meta.suggested_category_id || null;
+  const name = meta.dua_name_guj || meta.dua_name || ("dua " + ch.dua_id);
+  return new Promise(resolve => {
+    PLACE_RESOLVE = resolve;
+    const opts = [];
+    if (suggested && NODES[String(suggested)]) {
+      opts.push(`<option value="${suggested}" selected>${esc(pathLabel(suggested))} (suggested)</option>`);
+    }
+    Object.values(NODES).forEach(n => {
+      if (n.parent === null) return;
+      if (suggested && n.id === suggested) return;
+      opts.push(`<option value="${n.id}">${esc(pathLabel(n.id))}</option>`);
+    });
+    const html = `<div class="modal" id="placeModal"><div class="modal-card">
+      <h3>Place new dua</h3>
+      <p style="margin:4px 0"><b class="gj">${esc(name)}</b> (${meta.lines || "?"} lines)</p>
+      <label>Where should it go?</label>
+      <select id="placeCat" style="width:100%;padding:8px;border:1px solid #ccc;border-radius:6px;font-size:14px">${opts.join("")}</select>
+      <p style="font-size:12px;color:#666;margin-top:8px">A new item is created under the chosen category with all majmuo lines.</p>
+      <div style="margin-top:10px"><button onclick="confirmPlacement()">Place</button><button onclick="cancelPlacement()" style="background:#888">Skip</button></div>
+    </div></div>`;
+    document.body.insertAdjacentHTML("beforeend", html);
+  });
+}
+function confirmPlacement() {
+  const sel = document.getElementById("placeCat");
+  const v = sel ? Number(sel.value) : null;
+  closePlaceModal();
+  if (PLACE_RESOLVE) { const r = PLACE_RESOLVE; PLACE_RESOLVE = null; r(v); }
+}
+function cancelPlacement() {
+  closePlaceModal();
+  if (PLACE_RESOLVE) { const r = PLACE_RESOLVE; PLACE_RESOLVE = null; r(null); }
+}
+function closePlaceModal() { const m = document.getElementById("placeModal"); if (m) m.remove(); }
+async function placeNewDua(ch, parentId) {
+  let meta = {}; try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+  const name = meta.dua_name_guj || meta.dua_name || ("dua " + ch.dua_id);
+  const maxCat = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM categories"))[0].m;
+  const maxSeq = (await turso("SELECT COALESCE(MAX(sequence),0) AS m FROM categories WHERE parent_id=?", [parentId]))[0].m;
+  const catId = maxCat + 1;
+  await turso("INSERT INTO categories (id, parent_id, sequence, lang_name, english_name, is_last_level) VALUES (?,?,?,?,?,1)",
+    [catId, parentId, maxSeq + 1, name, meta.dua_name || ""]);
+  const lines = await turso("SELECT cont_id, cont_lineno, cont_action, cont_ar, cont_trans, cont_translit FROM majmuo_dualines WHERE dua_id=? AND cont_status=1 ORDER BY cont_lineno, cont_id", [ch.dua_id]);
+  const maxIt = (await turso("SELECT COALESCE(MAX(id),0) AS m FROM item_translations"))[0].m;
+  let firstRowId = null;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    const ar = (l.cont_ar || "").trim() || null;
+    const tr = (l.cont_trans || "").trim() || null;
+    const tl = (l.cont_translit || "").trim() || null;
+    let en = (l.cont_action || "").trim() || null;
+    if (ar || tr || tl) en = null;
+    const seq = (l.cont_lineno || 0) + 1;
+    const itId = maxIt + 1 + i;
+    await turso("INSERT INTO item_translations (id, category_id, sequence, language_title, arabic, translation, transliteration, is_visible, english, is_line_by_line, majmuo_cont_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+      [itId, catId, seq, name, ar, tr, tl, 1, en, 1, l.cont_id]);
+    if (firstRowId === null) firstRowId = itId;
+  }
+  await turso("INSERT OR REPLACE INTO majmuo_local_map (dua_id, dua_name, dua_name_guj, local_category_id, local_item_id, local_title, score, matched_lines, matchable_lines, status) VALUES (?,?,?,?,?,?,?,?,?,?)",
+    [ch.dua_id, meta.dua_name || "", meta.dua_name_guj || "", catId, firstRowId, name, null, lines.length, lines.length, "manual"]);
+  await turso("UPDATE majmuo_pending_changes SET status='applied' WHERE id=?", [ch.id]);
 }
 async function rejectPending(ids) {
   if (!ids || !ids.length) { alert("No changes selected."); return; }
@@ -951,6 +1031,92 @@ async function rejectPending(ids) {
     await turso("UPDATE majmuo_pending_changes SET status='rejected' WHERE id IN (" + ids.map(()=>"?").join(",") + ")", ids);
     render();
   } catch (e) { alert(e.message || e); }
+}
+
+// ---------- history ----------
+let HIST_OPEN = {};
+function toggleHistory(id) {
+  const el = document.getElementById("hist-" + id);
+  if (!el) return;
+  HIST_OPEN[id] = !HIST_OPEN[id];
+  el.style.display = HIST_OPEN[id] ? "block" : "none";
+}
+function histDetailsHtml(ch) {
+  let meta = {}; try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+  let h = "";
+  if (ch.change_type === "new_dua") {
+    if (meta.dua_name) h += `<div class="hist-field"><b>Name (en):</b> ${esc(meta.dua_name)}</div>`;
+    h += `<div class="hist-field"><b>Lines:</b> ${meta.lines || "?"}</div>`;
+    if (meta.suggested_category_id) h += `<div class="hist-field"><b>Suggested category:</b> ${meta.suggested_category_id}</div>`;
+  } else if (ch.change_type === "remove_dua") {
+    if (meta.dua_name) h += `<div class="hist-field"><b>Name (en):</b> ${esc(meta.dua_name)}</div>`;
+  } else {
+    const fields = [
+      ["Arabic","old_arabic","new_arabic"],
+      ["Translation","old_translation","new_translation"],
+      ["Transliteration","old_transliteration","new_transliteration"],
+      ["Instruction / info","old_english","new_english"],
+    ];
+    for (const [label, o, n] of fields) {
+      const ov = ch[o], nv = ch[n];
+      if (ov || nv) {
+        h += `<div class="diff"><div class="oldv"><b>${label} (old):</b><br>${esc(ov || "—")}</div><div class="newv"><b>${label} (new):</b><br>${esc(nv || "—")}</div></div>`;
+      }
+    }
+  }
+  h += `<div class="hist-field"><b>Batch:</b> ${esc(ch.batch_id || "—")} · ${esc(ch.created_at || "")}</div>`;
+  return h;
+}
+async function renderHistory() {
+  const view = document.getElementById("view");
+  view.innerHTML = `<div class="notice">Loading history…</div>`;
+  let rows, titles, localMapRows;
+  try {
+    rows = await turso("SELECT * FROM majmuo_pending_changes WHERE status IN ('applied','rejected') ORDER BY COALESCE(batch_id,'') DESC, id DESC");
+    titles = await turso("SELECT id, language_title FROM item_translations");
+    localMapRows = await turso("SELECT dua_id, local_category_id FROM majmuo_local_map");
+  } catch (e) {
+    view.innerHTML = `<div class="notice">Failed to load history: ${esc(e.message || e)}</div>`;
+    return;
+  }
+  const titleMap = {}; for (const t of titles) titleMap[String(t.id)] = t.language_title;
+  const localMap = {}; for (const m of localMapRows) if (m.local_category_id) localMap[String(m.dua_id)] = m;
+  const added = rows.filter(r => r.change_type === "new_dua" || r.change_type === "add");
+  const removed = rows.filter(r => r.change_type === "remove_dua" || r.change_type === "delete");
+  const updated = rows.filter(r => r.change_type === "update");
+  const histName = (ch) => {
+    let meta = {}; try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+    if (ch.change_type === "new_dua" || ch.change_type === "remove_dua") {
+      return meta.dua_name_guj || meta.dua_name || ("dua " + ch.dua_id);
+    }
+    return titleMap[String(ch.current_row_id)] || ("item row " + ch.current_row_id);
+  };
+  const histLevel = (ch) => {
+    let meta = {}; try { meta = JSON.parse(ch.meta || "{}"); } catch (e) {}
+    let catId = ch.category_id || meta.suggested_category_id || null;
+    const lm = localMap[String(ch.dua_id)];
+    if (lm && lm.local_category_id) catId = lm.local_category_id;
+    if (!catId) return "—";
+    return NODES[String(catId)] ? pathLabel(catId) : ("Category " + catId);
+  };
+  let html = `<h2 class="section-title">History</h2>`;
+  html += `<div class="section-sub"><b>${added.length}</b> added · <b>${removed.length}</b> removed · <b>${updated.length}</b> updated — click a name to expand its data.</div>`;
+  const section = (label, list) => {
+    if (!list.length) return "";
+    let h = `<h3 class="media-h">${label}</h3>`;
+    for (const ch of list) {
+      const badge = ch.status === "applied" ? `<span class="badge new">applied</span>` : `<span class="badge oldonly">rejected</span>`;
+      h += `<div class="hist-row">
+        <button class="hist-name" onclick="toggleHistory(${ch.id})"><span class="gj">${esc(histName(ch))}</span> ${badge}</button>
+        <span class="hist-level">${esc(histLevel(ch))}</span>
+      </div>`;
+      h += `<div id="hist-${ch.id}" class="hist-details" style="display:${HIST_OPEN[ch.id] ? "block" : "none"}">${histDetailsHtml(ch)}</div>`;
+    }
+    return h;
+  };
+  html += section("Added", added) + section("Removed", removed) + section("Updated", updated);
+  if (!rows.length) html += `<div class="notice">No history yet. Applied / rejected sync changes appear here.</div>`;
+  view.innerHTML = html;
 }
 
 // ---------- pending review queue (items with old + new data) ----------
