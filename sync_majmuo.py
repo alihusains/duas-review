@@ -269,12 +269,25 @@ def main():
                 touched.append(did)
         # new ids already in touched via meta_differs (old is None)
 
-    # removed duas (present locally, absent remotely): mark? just report
+    # removed duas (present locally, absent remotely): record as pending changes
     removed = [did for did in old_meta if did not in fresh_meta_by_id]
+    batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     if removed:
         print(f"duas removed upstream: {len(removed)}")
-
-    batch_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for did in removed:
+            existing = db.query("SELECT 1 FROM majmuo_pending_changes WHERE dua_id=? AND change_type='remove_dua' AND status='pending'", (did,))
+            if existing:
+                continue
+            if args.dry_run:
+                print(f"  would record remove_dua for id {did}")
+                continue
+            om = old_meta.get(did) or {}
+            cid = local_map.get(did)
+            meta = json.dumps({"dua_name": om.get("dua_name"), "dua_name_guj": om.get("dua_name_guj"), "dua_id": did})
+            db.execute(
+                "INSERT INTO majmuo_pending_changes (category_id, dua_id, change_type, meta, status, batch_id) VALUES (?,?,?,?, 'pending', ?)",
+                (cid, did, "remove_dua", meta, batch_id),
+            )
     print(f"touched duas: {len(touched)} (of {len(fresh_ids)})")
 
     stats = {"new": 0, "changed": 0, "new_duas": 0, "pending": 0, "line_changes": 0}
@@ -303,6 +316,7 @@ def main():
             if cid in old_by_id and line_fields(r) != line_fields(old_by_id[cid]):
                 changed_lines += 1
         has_line_change = (added_lines + deleted_lines + changed_lines) > 0
+        fresh_by_cont = {int(r["cont_id"]): line_fields(r) for r in fresh_lines}
 
         if args.dry_run:
             if changed or has_line_change:
