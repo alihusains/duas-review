@@ -14,6 +14,19 @@ let DB_TABLES = null;
 let DB_TABLE = null;
 let DB_PAGE = 0;
 const DB_PAGE_SIZE = 50;
+let DB_FILTER = null; // {col, op, val} — col "" means all columns
+const DB_OPS = [
+  ["contains", "contains"],
+  ["equals", "equals"],
+  ["startsWith", "starts with"],
+  ["endsWith", "ends with"],
+  ["gt", ">"],
+  ["gte", ">="],
+  ["lt", "<"],
+  ["lte", "<="],
+  ["empty", "is empty"],
+  ["notEmpty", "is not empty"],
+];
 let DB_META_CACHE = {}; // category_id -> meta object or null
 let MEDIA_FILTER = "";
 
@@ -1093,19 +1106,73 @@ async function renderDb() {
     }
   }
   if (!DB_TABLE && DB_TABLES.length) DB_TABLE = DB_TABLES[0];
+  let cols = [];
+  try {
+    const colsRows = await turso("SELECT name FROM pragma_table_info('" + DB_TABLE.replace(/'/g, "''") + "')");
+    cols = colsRows.map(r => r.name);
+  } catch (e) { /* filter bar falls back to All columns only */ }
   let html = `<h2 class="section-title">DB viewer</h2>`;
-  html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center">`;
+  html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;align-items:center">`;
   html += `<select id="dbTableSelect" onchange="selectDbTable(this.value)" style="padding:6px;border:1px solid #ccc;border-radius:6px">`;
   for (const t of DB_TABLES) html += `<option value="${esc(t)}" ${t === DB_TABLE ? "selected" : ""}>${esc(t)}</option>`;
   html += `</select>`;
   html += `<button onclick="loadDbPage(0)">Refresh</button>`;
   html += `</div>`;
+  html += `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;align-items:center">`;
+  html += `<select id="dbFilterCol" style="padding:6px;border:1px solid #ccc;border-radius:6px">`;
+  html += `<option value="" ${!DB_FILTER || !DB_FILTER.col ? "selected" : ""}>All columns</option>`;
+  for (const c of cols) html += `<option value="${esc(c)}" ${DB_FILTER && DB_FILTER.col === c ? "selected" : ""}>${esc(c)}</option>`;
+  html += `</select>`;
+  html += `<select id="dbFilterOp" style="padding:6px;border:1px solid #ccc;border-radius:6px">`;
+  for (const [v, label] of DB_OPS) html += `<option value="${v}" ${DB_FILTER && DB_FILTER.op === v ? "selected" : ""}>${esc(label)}</option>`;
+  html += `</select>`;
+  html += `<input id="dbFilterVal" value="${esc(DB_FILTER ? DB_FILTER.val : "")}" placeholder="value" style="padding:6px;border:1px solid #ccc;border-radius:6px;min-width:140px" onkeydown="if(event.key==='Enter')applyDbFilter()">`;
+  html += `<button onclick="applyDbFilter()">Filter</button>`;
+  html += `<button onclick="clearDbFilter()">Clear</button>`;
+  html += `</div>`;
   html += `<div id="dbContent"><div class="notice">Loading…</div></div>`;
   view.innerHTML = html;
   loadDbPage(DB_PAGE);
 }
-function selectDbTable(t) { DB_TABLE = t; DB_PAGE = 0; loadDbPage(0); }
+function selectDbTable(t) { DB_TABLE = t; DB_PAGE = 0; DB_FILTER = null; renderDb(); }
 function quoteIdent(name) { return '"' + String(name).replace(/"/g, '""') + '"'; }
+function likeEsc(v) { return String(v).replace(/[\\%_]/g, m => "\\" + m); }
+function dbFilterWhere(cols) {
+  const f = DB_FILTER;
+  if (!f) return { sql: "", args: [] };
+  if (!f.val && f.op !== "empty" && f.op !== "notEmpty") return { sql: "", args: [] };
+  const targets = f.col ? [f.col] : cols;
+  if (!targets.length) return { sql: "", args: [] };
+  const isNum = /^[+-]?\d+(\.\d+)?$/.test(f.val);
+  const num = isNum ? Number(f.val) : f.val;
+  const cmpOps = { gt: ">", gte: ">=", lt: "<", lte: "<=" };
+  const parts = [];
+  const args = [];
+  for (const c of targets) {
+    const q = quoteIdent(c);
+    if (f.op === "contains") { parts.push(q + " LIKE ? ESCAPE '\\'"); args.push("%" + likeEsc(f.val) + "%"); }
+    else if (f.op === "equals") { parts.push(q + " = ?"); args.push(num); }
+    else if (f.op === "startsWith") { parts.push(q + " LIKE ? ESCAPE '\\'"); args.push(likeEsc(f.val) + "%"); }
+    else if (f.op === "endsWith") { parts.push(q + " LIKE ? ESCAPE '\\'"); args.push("%" + likeEsc(f.val)); }
+    else if (cmpOps[f.op]) { parts.push(q + " " + cmpOps[f.op] + " ?"); args.push(num); }
+    else if (f.op === "empty") { parts.push("(" + q + " IS NULL OR " + q + " = '')"); }
+    else if (f.op === "notEmpty") { parts.push("(" + q + " IS NOT NULL AND " + q + " <> '')"); }
+  }
+  return { sql: " WHERE " + parts.join(" OR "), args };
+}
+function applyDbFilter() {
+  const col = document.getElementById("dbFilterCol").value;
+  const op = document.getElementById("dbFilterOp").value;
+  const val = document.getElementById("dbFilterVal").value;
+  DB_FILTER = { col, op, val };
+  DB_PAGE = 0;
+  loadDbPage(0);
+}
+function clearDbFilter() {
+  DB_FILTER = null;
+  DB_PAGE = 0;
+  loadDbPage(0);
+}
 async function loadDbPage(page) {
   DB_PAGE = page;
   const container = document.getElementById("dbContent");
@@ -1116,11 +1183,12 @@ async function loadDbPage(page) {
     if (!DB_TABLES || !DB_TABLES.includes(table)) throw new Error("Unknown table");
     const colsRows = await turso("SELECT name FROM pragma_table_info('" + table.replace(/'/g, "''") + "')");
     const cols = colsRows.map(r => r.name);
-    const count = (await turso("SELECT COUNT(*) AS c FROM " + quoteIdent(table)))[0].c;
+    const fw = dbFilterWhere(cols);
+    const count = (await turso("SELECT COUNT(*) AS c FROM " + quoteIdent(table) + fw.sql, fw.args))[0].c;
     const offset = page * DB_PAGE_SIZE;
-    const rows = await turso("SELECT * FROM " + quoteIdent(table) + " LIMIT ? OFFSET ?", [DB_PAGE_SIZE, offset]);
+    const rows = await turso("SELECT * FROM " + quoteIdent(table) + fw.sql + " LIMIT ? OFFSET ?", [...fw.args, DB_PAGE_SIZE, offset]);
     const totalPages = Math.max(1, Math.ceil(count / DB_PAGE_SIZE));
-    let h = `<div style="margin-bottom:6px;color:#666;font-size:13px">${count} row(s) · page ${page + 1} of ${totalPages}</div>`;
+    let h = `<div style="margin-bottom:6px;color:#666;font-size:13px">${DB_FILTER ? count + " filtered row(s)" : count + " row(s)"} · page ${page + 1} of ${totalPages}</div>`;
     h += `<div style="overflow-x:auto;-webkit-overflow-scrolling:touch"><table style="width:100%;border-collapse:collapse;min-width:600px">`;
     h += `<thead><tr>${cols.map(c => `<th style="border:1px solid #ddd;background:#f0f0f0;padding:6px 8px;text-align:left;font-size:12px">${esc(c)}</th>`).join("")}</tr></thead>`;
     h += `<tbody>`;
